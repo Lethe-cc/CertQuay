@@ -1,0 +1,348 @@
+// Package caclient 封装 step-ca SDK：信任根引导、OTT 生成、签发/续期/吊销。
+package caclient
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/smallstep/certificates/api"
+	"github.com/smallstep/certificates/authority/provisioner"
+	"github.com/smallstep/certificates/ca"
+	"go.step.sm/crypto/jose"
+	"go.step.sm/crypto/pemutil"
+)
+
+// Config 是适配层连接 CA 所需的配置。
+type Config struct {
+	URL                 string // CA 地址，如 https://localhost:9000
+	RootFingerprint     string // root CA SHA256 指纹（首次引导用，来自容器日志）
+	ProvisionerName     string // JWK provisioner 名
+	ProvisionerPassword string // provisioner 密码（解密 encryptedKey）
+}
+
+// Client 封装 ca.Client 与 provisioner 签名密钥。
+type Client struct {
+	cfg    Config
+	client *ca.Client
+	pool   *x509.CertPool
+
+	mu     sync.Mutex // 保护 signer 懒加载
+	signer *provisionerSigner
+}
+
+type provisionerSigner struct {
+	name   string
+	kid    string
+	key    *jose.JSONWebKey
+	signer jose.Signer
+}
+
+// New 创建客户端。提供 RootFingerprint 时按指纹引导信任（TOFU），
+// 否则要求 RootFile 已存在（由调用方通过 WithRootFile 语义处理）。
+func New(cfg Config, rootPEM []byte) (*Client, error) {
+	var pool *x509.CertPool
+	var tr http.RoundTripper
+
+	if len(rootPEM) > 0 {
+		pool = x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(rootPEM) {
+			return nil, fmt.Errorf("解析 root PEM 失败")
+		}
+		tr = &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}}
+	} else if cfg.RootFingerprint != "" {
+		// 用指纹通过 /root/<sha256> 引导（SDK 内部校验指纹）
+		c, err := ca.NewClient(cfg.URL, ca.WithRootSHA256(cfg.RootFingerprint))
+		if err != nil {
+			return nil, fmt.Errorf("按指纹引导 CA 客户端失败: %w", err)
+		}
+		return &Client{cfg: cfg, client: c, pool: c.GetRootCAs()}, nil
+	} else {
+		return nil, fmt.Errorf("必须提供 root PEM 或 root 指纹")
+	}
+
+	c, err := ca.NewClient(cfg.URL, ca.WithTransport(tr))
+	if err != nil {
+		return nil, err
+	}
+	return &Client{cfg: cfg, client: c, pool: pool}, nil
+}
+
+// Health 透传 CA 健康检查。
+func (c *Client) Health() (*api.HealthResponse, error) { return c.client.Health() }
+
+// Roots 返回信任链 PEM（root + intermediate）。
+func (c *Client) Roots() ([]byte, error) {
+	resp, err := c.client.Roots()
+	if err != nil {
+		return nil, err
+	}
+	var buf []byte
+	for _, crt := range resp.Certificates {
+		buf = append(buf, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: crt.Raw})...)
+	}
+	return buf, nil
+}
+
+// RootPEM 返回当前信任的 root 证书 PEM（用于落盘缓存）。
+func (c *Client) RootPEM() []byte {
+	resp, err := c.client.Roots()
+	if err != nil {
+		return nil
+	}
+	var buf []byte
+	for _, crt := range resp.Certificates {
+		buf = append(buf, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: crt.Raw})...)
+	}
+	return buf
+}
+
+// loadSigner 懒加载 provisioner 签名密钥：
+// /provisioners 找到 kid → /provisioners/<kid>/encrypted-key 取 JWE →
+// 密码解密 → ES256 私钥。
+func (c *Client) loadSigner() (*provisionerSigner, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.signer != nil {
+		return c.signer, nil
+	}
+
+	resp, err := c.client.Provisioners()
+	if err != nil {
+		return nil, fmt.Errorf("获取 provisioners 失败: %w", err)
+	}
+	var kid string
+	for _, p := range resp.Provisioners {
+		if p.GetName() == c.cfg.ProvisionerName && p.GetType() == provisioner.TypeJWK {
+			kid, _, _ = p.GetEncryptedKey()
+			break
+		}
+	}
+	if kid == "" {
+		return nil, fmt.Errorf("未找到 JWK provisioner %q", c.cfg.ProvisionerName)
+	}
+
+	keyResp, err := c.client.ProvisionerKey(kid)
+	if err != nil {
+		return nil, fmt.Errorf("获取 encryptedKey 失败: %w", err)
+	}
+	raw, err := jose.Decrypt([]byte(keyResp.Key), jose.WithPassword([]byte(c.cfg.ProvisionerPassword)))
+	if err != nil {
+		return nil, fmt.Errorf("解密 provisioner key 失败（检查密码）: %w", err)
+	}
+	var key jose.JSONWebKey
+	if err := json.Unmarshal(raw, &key); err != nil {
+		return nil, fmt.Errorf("解析 provisioner JWK 失败: %w", err)
+	}
+	if key.KeyID == "" {
+		key.KeyID = kid
+	}
+	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.ES256, Key: key.Key},
+		(&jose.SignerOptions{}).WithHeader(jose.HeaderKey("kid"), kid))
+	if err != nil {
+		return nil, fmt.Errorf("创建 JWT signer 失败: %w", err)
+	}
+	c.signer = &provisionerSigner{name: c.cfg.ProvisionerName, kid: kid, key: &key, signer: signer}
+	return c.signer, nil
+}
+
+// audience 构造 OTT 的 aud：https://<host>/1.0/sign（无端口，与 CA 端
+// GetAudiences 的 stripPort 匹配规则一致；host 取 CA URL 的主机名）。
+func (c *Client) audience(path string) (string, error) {
+	u, err := url.Parse(c.cfg.URL)
+	if err != nil {
+		return "", err
+	}
+	return "https://" + u.Hostname() + "/1.0/" + path, nil
+}
+
+// token 生成一次性 OTT。sub 为证书主体，sans 为 SAN 列表。
+func (c *Client) token(sub string, sans []string, action string) (string, error) {
+	s, err := c.loadSigner()
+	if err != nil {
+		return "", err
+	}
+	aud, err := c.audience(action)
+	if err != nil {
+		return "", err
+	}
+	jti, err := randomHex(16)
+	if err != nil {
+		return "", err
+	}
+	now := time.Now().UTC()
+	claims := map[string]any{
+		"iss": s.name,
+		"sub": sub,
+		"aud": []string{aud},
+		"exp": now.Add(5 * time.Minute).Unix(),
+		"nbf": now.Add(-1 * time.Minute).Unix(),
+		"iat": now.Unix(),
+		"jti": jti,
+	}
+	if action == "sign" && len(sans) > 0 {
+		claims["sans"] = sans
+	}
+	tok, err := jose.Signed(s.signer).Claims(claims).CompactSerialize()
+	if err != nil {
+		return "", fmt.Errorf("签发 OTT 失败: %w", err)
+	}
+	return tok, nil
+}
+
+// SignRequest 是签发入参。
+type SignRequest struct {
+	CommonName string
+	SANs       []string // DNS 名 / IP / email / URI
+	Duration   time.Duration
+}
+
+// SignResult 是签发出参。私钥仅在此响应中出现一次（模式 A，不落盘）。
+type SignResult struct {
+	CertPEM     []byte
+	ChainPEM    []byte // leaf + intermediates
+	PrivateKey  []byte // PKCS#8 PEM
+	Certificate *x509.Certificate
+}
+
+// Sign 生成 ECDSA P-256 密钥对 + CSR → OTT → CA /sign。
+func (c *Client) Sign(req SignRequest) (*SignResult, error) {
+	if req.CommonName == "" {
+		return nil, fmt.Errorf("commonName 不能为空")
+	}
+	if req.Duration <= 0 {
+		req.Duration = 24 * time.Hour
+	}
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	sans := req.SANs
+	if len(sans) == 0 {
+		sans = []string{req.CommonName}
+	}
+	tmpl := &x509.CertificateRequest{Subject: pkix.Name{CommonName: req.CommonName}}
+	for _, s := range sans {
+		switch {
+		case net.ParseIP(s) != nil:
+			tmpl.IPAddresses = append(tmpl.IPAddresses, net.ParseIP(s))
+		case strings.Contains(s, "@"):
+			tmpl.EmailAddresses = append(tmpl.EmailAddresses, s)
+		case strings.Contains(s, "://"):
+			if u, err := url.Parse(s); err == nil {
+				tmpl.URIs = append(tmpl.URIs, u)
+			}
+		default:
+			tmpl.DNSNames = append(tmpl.DNSNames, s)
+		}
+	}
+	csrDER, err := x509.CreateCertificateRequest(rand.Reader, tmpl, priv)
+	if err != nil {
+		return nil, err
+	}
+	csr, err := x509.ParseCertificateRequest(csrDER)
+	if err != nil {
+		return nil, err
+	}
+	ott, err := c.token(req.CommonName, sans, "sign")
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.client.Sign(&api.SignRequest{
+		CsrPEM:   api.CertificateRequest{CertificateRequest: csr},
+		OTT:      ott,
+		NotAfter: api.NewTimeDuration(time.Now().Add(req.Duration)),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("CA 签发失败: %w", err)
+	}
+	keyPEM, err := pemutil.Serialize(priv, pemutil.WithPKCS8(true))
+	if err != nil {
+		return nil, err
+	}
+	leaf := resp.ServerPEM.Certificate
+	var chain []byte
+	for _, crt := range resp.CertChainPEM {
+		chain = append(chain, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: crt.Raw})...)
+	}
+	if len(chain) == 0 {
+		chain = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw})
+	}
+	return &SignResult{
+		CertPEM:     pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw}),
+		ChainPEM:    chain,
+		PrivateKey:  pem.EncodeToMemory(keyPEM),
+		Certificate: leaf,
+	}, nil
+}
+
+// Renew 用台账中的证书 + 客户端上传的私钥走 mTLS /renew（续期不换钥）。
+func (c *Client) Renew(certPEM, keyPEM []byte) (*SignResult, error) {
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		return nil, fmt.Errorf("证书/私钥不匹配: %w", err)
+	}
+	tr := &http.Transport{TLSClientConfig: &tls.Config{
+		RootCAs:      c.pool,
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS12,
+	}}
+	resp, err := c.client.Renew(tr)
+	if err != nil {
+		return nil, fmt.Errorf("CA 续期失败: %w", err)
+	}
+	leaf := resp.ServerPEM.Certificate
+	var chain []byte
+	for _, crt := range resp.CertChainPEM {
+		chain = append(chain, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: crt.Raw})...)
+	}
+	return &SignResult{
+		CertPEM:     pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw}),
+		ChainPEM:    chain,
+		Certificate: leaf,
+	}, nil
+}
+
+// Revoke 用 OTT 被动吊销（入 CRL/OCSP）。sub 必须为序列号（十进制）。
+func (c *Client) Revoke(serial, reason string, reasonCode int) error {
+	ott, err := c.token(serial, nil, "revoke")
+	if err != nil {
+		return err
+	}
+	_, err = c.client.Revoke(&api.RevokeRequest{
+		Serial:     serial,
+		OTT:        ott,
+		Reason:     reason,
+		ReasonCode: reasonCode,
+		Passive:    true,
+	}, nil)
+	return err
+}
+
+func randomHex(n int) (string, error) {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+// Fingerprint 计算证书 SHA256 指纹（hex）。
+func Fingerprint(der []byte) string {
+	sum := sha256.Sum256(der)
+	return hex.EncodeToString(sum[:])
+}

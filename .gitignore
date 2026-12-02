@@ -1,0 +1,35 @@
+# 密钥与密码 —— 绝不入库（docs/design.md §8）
+secrets/
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+
+# Go
+server/certquay-server
+server/bin/
+*.test
+
+# SQLite 台账
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+data/
+
+# 前端
+node_modules/
+web/dist/
+web/.vite/
+*.tsbuildinfo
+*.local
+
+# 编辑器 / 系统
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# 日志
+*.log
