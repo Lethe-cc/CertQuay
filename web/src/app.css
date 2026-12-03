@@ -84,6 +84,9 @@ input, textarea, select {
   padding: 8px; font-size: 14px; font-family: inherit;
 }
 input:focus, textarea:focus, select:focus { outline: 1px solid var(--accent); }
+/* 隐藏的 file input（由按钮 .click() 触发）：全局 input{display:block} 会盖过
+   UA 的 [hidden]{display:none}，需显式压回，否则原生 Choose File 控件泄漏显示 */
+[hidden] { display: none !important; }
 
 button {
   background: var(--bg); color: var(--text);
