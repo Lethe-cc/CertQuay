@@ -26,6 +26,16 @@ const en: Record<string, string> = {
     'Private keys are delivered once at issuance and never stored server-side',
   // 签发表单
   '签发证书': 'Issue certificate',
+  '📄 从 OpenSSL 配置导入（san.conf）': '📄 Import from OpenSSL config (san.conf)',
+  '配置文件超过 256KB': 'Config file exceeds 256 KB',
+  '✅ 已导入 {name}：{fields}{warn}': '✅ Imported {name}: {fields}{warn}',
+  '⚠️ 配置导入失败：{msg}': '⚠️ Config import failed: {msg}',
+  '未识别到 OpenSSL req 配置（需要 [req] / [dn] / 扩展 section）':
+    'No OpenSSL req config recognized (needs [req] / [dn] / extension sections)',
+  '配置含多个 O/OU，仅取第一个': 'Config has multiple O/OU values; only the first is used',
+  '配置声明 CA:TRUE，签发表单只签叶子证书，已忽略': 'Config declares CA:TRUE; the issue form only signs leaf certs, ignored',
+  'default_bits={bits} 已忽略：密钥由服务端生成（ECDSA P-256）':
+    'default_bits={bits} ignored: keys are generated server-side (ECDSA P-256)',
   '如 svc-a.internal': 'e.g. svc-a.internal',
   'SANs（逗号/空格分隔，支持 DNS / IP / email）': 'SANs (comma/space separated; DNS / IP / email)',
   '有效期': 'Validity',
@@ -39,6 +49,17 @@ const en: Record<string, string> = {
   '10 年': '10 years',
   '99 年（上限）': '99 years (max)',
   '🔐 加密托管私钥（可随时下载 / 免上传续期）': '🔐 Escrow private key (download anytime / renew without upload)',
+  '用途': 'Purpose',
+  '组织 O（可选）': 'Organization O (optional)',
+  '部门 OU（可选）': 'Org. unit OU (optional)',
+  '组织 O': 'Organization O',
+  '部门 OU': 'Org. unit OU',
+  '通用（服务端 + 客户端）': 'General (server + client)',
+  '服务端（serverAuth）': 'Server (serverAuth)',
+  '客户端（clientAuth）': 'Client (clientAuth)',
+  '生效时间（可选，缺省立即生效；可回溯过去）': 'Not before (optional; defaults to now, past dates allowed)',
+  '用途需 CA 已应用 deploy/apply-ca-template.sh；未应用时一律签双用途。':
+    'Purpose selection requires deploy/apply-ca-template.sh applied to the CA; otherwise dual-purpose certs are always issued. ',
   '签发中…': 'Issuing…',
   '🔏 签发': '🔏 Issue',
   '密钥对由服务端生成（ECDSA P-256）。': 'Key pair generated server-side (ECDSA P-256). ',
@@ -201,6 +222,37 @@ const en: Record<string, string> = {
   '沿签名链校验是否到达本 CA 根或登记信任锚': 'Verify the signature chain reaches this CA’s root or a registered anchor',
   '信任锚': 'Trust anchor',
   '签名链已校验，命中信任锚：{name}': 'Signature chain verified; matched anchor: {name}',
+  '签名链已校验，命中信任根：{name}': 'Signature chain verified; matched trust root: {name}',
+  // 项目 ↔ 信任根关联（在 🛡️ 面板按项目管理，台账不显示根行）
+  '本 CA 根': 'This CA’s root',
+  '解除关联': 'Unlink',
+  '已关联到项目，点 ✕ 解除': 'Linked to this project; click ✕ to unlink',
+  '解除与项目 {name} 的关联？不影响信任根列表与证书校验。':
+    'Unlink from project {name}? The trust-root list and certificate verification are unaffected.',
+  '已失效的项目关联': 'Stale project links',
+  '信任根已删除': 'Trust root deleted',
+  '解除项目 {name} 与信任根 {root} 的关联？该根已不在信任根列表中（清理孤儿引用）。':
+    'Unlink trust root {root} from project {name}? The root is no longer in the trust-root list (cleaning up an orphan reference).',
+  '插入项目': 'Add to project',
+  '插入到项目…': 'Add to project…',
+  '把该信任根关联到项目（在 🛡️ 面板按项目管理）': 'Link this trust root to a project (managed per project in the 🛡️ panel)',
+  '⚓ 已自动登记信任锚：{list}（存量证书已重新校验）': '⚓ Auto-registered trust anchor(s): {list} (existing certificates re-verified)',
+  '🛡️ 已自动关联信任根到项目：{list}': '🛡️ Auto-linked trust root(s) to the project: {list}',
+  '💡 导入内容中的自签根 CA 会自动登记为信任锚，并关联到归属项目（🛡️ 信任根面板查看）；本 CA 根在签发时自动关联。':
+    '💡 Self-signed root CAs found in imported content are auto-registered as trust anchors and linked to the target project (see the 🛡️ trust-roots panel); this CA’s root is auto-linked on issuance.',
+  '💡 「插入项目」把根关联到项目（卡片上显示 🗂️ 项目标签，点 ✕ 解除）；台账分组内以青色根行展示（点根名跳转到这里）；导入时发现的自签根会自动登记并关联，本 CA 根在签发时自动关联。':
+    '💡 “Add to project” links a root to a project (🗂️ project tags on the card; click ✕ to unlink); ledger groups show roots as teal rows (click the root name to jump here); self-signed roots found during import are auto-registered and linked, and this CA’s root is auto-linked on issuance.',
+  '{n} 个信任根': '{n} trust root(s)',
+  '解除与项目的关联？仅移除引用，不删除信任根本身。':
+    'Unlink from the project? Only removes the reference; the trust root itself is not deleted.',
+  '解除与项目的关联？该根已不在信任根列表中（清理孤儿引用）。':
+    'Unlink from the project? The root is no longer in the trust-root list (cleaning up an orphan reference).',
+  '仅解除项目引用，不删除信任根': 'Only removes the project reference; does not delete the trust root',
+  '关联时间': 'Linked at',
+  '对应的信任锚已被删除，去 🛡️ 面板清理关联': 'The trust anchor was deleted; clean up the link in the 🛡️ panel',
+  '在 🛡️ 信任根面板中查看该根': 'View this root in the 🛡️ trust-roots panel',
+  '💡 信任根为只读引用，来自 🛡️ 信任根列表；在面板中可插入其他项目或管理信任锚。':
+    '💡 Trust roots are read-only references from the 🛡️ trust-roots list; use the panel to link them to other projects or manage trust anchors.',
 }
 
 // 后端返回的中文错误 / 提示 / 跳过原因 → 英文（精确匹配，未命中原样展示）
@@ -253,6 +305,8 @@ const serverMessages: Record<string, string> = {
     'A trust anchor must be a self-signed root CA certificate (this one is issued by another CA)',
   '该信任根已登记（SHA256 指纹相同）': 'This trust root is already registered (same SHA256 fingerprint)',
   '信任锚不存在': 'Trust anchor not found',
+  'fingerprint 不能为空': 'fingerprint must not be empty',
+  '信任根列表中未找到该指纹对应的根证书': 'No root certificate with this fingerprint found in the trust-root list',
   '签名链到达本 CA 信任根': 'Signature chain reaches this CA’s trust root',
   '签名链未到达任何受信根（可导入完整链，或登记对应根 CA 为信任锚）':
     'Signature chain does not reach any trusted root (import the full chain, or register the issuing root CA as an anchor)',
@@ -273,6 +327,7 @@ const serverPrefixes: [string, string][] = [
   ['解析 PKCS#7 失败: ', 'Failed to parse PKCS#7: '],
   ['落库失败: ', 'Ledger insert failed: '],
   ['信任锚落库失败: ', 'Anchor insert failed: '],
+  ['关联落库失败: ', 'Failed to persist root link: '],
   ['链校验结果落库失败: ', 'Failed to persist verification result: '],
   ['信任根解析失败: ', 'Failed to parse trust roots: '],
   ['签名链到达登记信任锚 ', 'Signature chain reaches registered anchor '],

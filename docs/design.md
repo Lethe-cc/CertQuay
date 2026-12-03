@@ -127,6 +127,57 @@ step-ca (官方镜像, :9000)
 > `client.Revoke` / `client.Roots` / `client.Health`；
 > JWK/JWE 处理在 `go.step.sm/crypto/jose`。
 
+### 4.6 证书用途（EKU）、生效时间与 Subject O/OU（✅ 已实现，2026-12-03）
+
+**源码核实的两条关键结论（v0.30.2）**：
+
+1. **EKU 无法纯客户端定制**。`/sign` 虽有 `templateData` 字段，但
+   `authority/provisioner/options.go` 的 `CustomTemplateOptions` 在
+   provisioner **未配置自定义模板**时直接短路——用户 templateData 被忽略，
+   永远套用内置 `DefaultLeafTemplate`（写死 `serverAuth+clientAuth`）。
+   CSR 里写 EKU 同样无效（CA 不照抄 CSR）。因此用途区分**必须**给
+   provisioner 配模板，没有第二条 API 路径。
+2. **notBefore 可以自定义**。`api.SignRequest.NotBefore` →
+   `profileDefaultDuration.Modify` 优先采用请求值（显式传入时不再 backdate）；
+   `validityValidator` 只要求 notAfter 在未来、时长在 min/max 内，
+   **过去的 notBefore 合法**——脚本里 faketime 的场景走 API 一个字段即可。
+3. **CSR 的 O/OU 不会自动进证书**。JWK provisioner 用
+   `x509util.CreateTemplateData(commonName, sans)`（crypto@v0.77.1
+   templates.go）构造模板数据，`.Subject` **只含 token claims 里的 CN**；
+   CSR Subject 的 Organization/OU 在模板路径下被丢弃。必须经
+   `templateData` 显式传递（`.Insecure.User.organization` 等）并在模板里
+   显式构造 subject 对象（O/OU 字段名为 `organization`/`organizationalUnit`，
+   见 x509util/name.go）。
+
+**实现**（对齐 `test/gen-cert.sh` 的 server_ext / client_ext 语义）：
+
+- `deploy/leaf-template.json`：按 `.Insecure.User.purpose` 分支的证书模板——
+  `server` → KU digitalSignature+keyEncipherment / EKU serverAuth；
+  `client` → KU digitalSignature / EKU clientAuth；缺省 → 双 EKU（兼容旧行为）；
+  另按 `.Insecure.User.organization/organizationalUnit` 分支显式构造 subject
+  （否则 `{{ toJson .Subject }}` 仅 CN）
+- `deploy/apply-ca-template.sh`：幂等注入 ca.json 的
+  `provisioners[certquay].options.x509.template` 并重启 CA（重建卷后需重跑）
+- 后端 `SignRequest.Purpose/NotBefore/Organization/OrganizationalUnit` →
+  `/sign` 的 `templateData`/`notBefore`；API 校验 purpose 枚举、RFC3339、
+  「notBefore+duration 须仍在未来」
+- 前端签发表单：用途下拉 + 可选生效时间（datetime-local）+
+  可选组织 O / 部门 OU 输入框；
+  详情面板用途从证书 PEM 的 EKU OID 识别（导入证书同样显示）
+- 台账展示 O/OU：API 响应附 `organization`/`organizationalUnit` 数组
+  （`fillSubjectParts` 从 PEM 现解析，**不落库**，导入的外部证书同样识别）；
+  仅详情面板单独成项（行内不显示，保持列表简洁）
+- **san.conf 一键导入**（`web/src/opensslConf.ts`，纯前端解析）：签发表单顶部
+  选择 openssl req 配置 → 提取 `distinguished_name` DN 段的 CN/O/OU、
+  `req_extensions` 扩展段的 `subjectAltName`（支持 `@section` 引用与内联
+  `DNS:…` 写法）与 `extendedKeyUsage` → 自动填表；不可映射字段
+  （default_bits/CA:TRUE 等）以警告提示，不阻断导入
+
+安全说明：用户 templateData 虽可注入模板变量，但 CN/SAN 仍由 OTT claims
+验证器强制，无法越权签其他域名；中间 CA 无 EKU 限制（EKU: None, pathlen=0），
+任意叶子 EKU 可签。ECDSA 密钥下 keyEncipherment 无实际作用（ECDHE 不用），
+为对齐脚本语义 server 证仍携带，无害。
+
 ## 5. 部署方案
 
 ### 5.1 官方镜像（源码核实）
@@ -197,7 +248,7 @@ services:
 - 未做二次口令/项目级权限（内部工具，依赖部署边界）；M2 鉴权后建议对 /key 加项目权限；
   后续可升级为项目级策略配置或 KMS 主密钥
 
-## 7. 信任根管理（✅ A+B 已实现，2026-12-03；C 暂缓）
+## 7. 信任根管理（✅ A+B+项目关联已实现，2026-12-03；C 暂缓）
 
 > 需求起点：「能否新建/管理信任根？」结论：**管理可以做（查看/登记/校验），
 > 新建只能靠多实例**。step-ca 没有在线新建根的 API，一个实例只有一套根；
@@ -212,7 +263,9 @@ services:
   没有 Intermediates() 方法 → `caclient.Roots()` 额外裸 HTTPS GET `/intermediates.pem`
   （复用 TLS 信任池，10s 超时 / 1MB 上限，失败静默降级为仅根），拼接后
   `GET /api/roots` 下载与面板展示都是**根 + 中间**完整 bundle
-- 前端：顶栏 🛡️ → RootsPanel，本 CA 根（根·自签）/ 中间 CA 卡片，
+- 前端：RootsPanel 为**侧栏可折叠卡片**（与签发/导入同款 CollapsibleCard，
+  受控开合存 localStorage `roots` 键；顶栏 🛡️ chip 切换，台账根名跳转自动展开），
+  本 CA 根（根·自签）/ 中间 CA 卡片，
   查看 PEM / 复制指纹 / 下载 PEM；无新表、纯只读
 
 ### 7.2 B — 外部信任锚 + 签名链校验
@@ -256,8 +309,62 @@ ALTER TABLE certificates ADD COLUMN anchor_id INTEGER NOT NULL DEFAULT 0;
 | 本 CA 证书链校验失败（ECDSA verification failure） | 候选池缺受信根本身：step-ca 链不含根，最后一跳找不到签发方 → 根入池 |
 | 登记锚后存量证书「0 张命中」 | 校验只在导入时跑过 → 锚增删后 `reverifyAll()` 全量重校验 |
 | 删锚后展开详情仍显示旧 ⚓ / 旧校验结论 | 前端 detail/verify state 缓存 → CertRow `useEffect` 随刷新同步 detail；CertDetail `useEffect` 在 anchorId/status/notAfter 变化时清空 verify |
+| 侧栏折叠开关点了「没反应」（状态翻转两次） | main.tsx 用 React StrictMode，dev 下 setState updater 双调用；localStorage 写副作用放在 updater 里被执行两次 → 副作用一律移到 updater 外（CollapsibleCard.toggle / setRootsOpen） |
+| 每次刷新台账先显示证书、根行晚一帧插进来 | 旧 refresh 分两批 setState（先证书后 projectRoots）→ 改为先取项目列表，其余接口 + 各项目根一个 `Promise.all`，全部到齐后单批提交，台账无中间态 |
 
-### 7.4 C — 多 CA（每项目独立根，暂缓）
+### 7.4 项目 ↔ 信任根关联（✅ 已实现，2026-12-03）
+
+> 需求：「台账中自动把信任根列表对应的 rootca 插入项目（如 XXE）；OBB 上传
+> client/server 证书 + rootca 后，自动把 rootca 加入当前信任根列表」。
+
+数据模型（自动迁移）：
+
+```sql
+CREATE TABLE IF NOT EXISTS project_roots (
+  project_id INTEGER NOT NULL,
+  fingerprint TEXT NOT NULL,       -- 本 CA 根或 trust_anchors 的 SHA256
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (project_id, fingerprint)
+);
+```
+
+- **不存证书副本**：只存指纹引用，展示时 `resolveRootCert(fp)` 先查本 CA 根链
+  再查 trust_anchors；锚被删时 `DeleteTrustAnchor` 级联清理指向该指纹的关联；
+  历史孤儿关联在 🛡️ 面板「已失效的项目关联」区列出供解除。
+  删项目级联清关联（`DeleteProject`）
+- API（`roots.go`）：`GET/POST /api/projects/{id}/roots`（POST 幂等
+  `INSERT OR IGNORE`，fingerprint 必须能解析到本 CA 根或已登记锚，否则 404）、
+  `DELETE /api/projects/{id}/roots/{fp}`
+- **自动关联**：
+  - 签发落库后 `LinkProjectRoot(project.ID, 本CA根fp)`（api.go Sign）
+  - 导入时扫描证书 + 链中的**自签 CA**（`IsCA && CheckSignatureFrom(self)==nil`）：
+    非本 CA 根且未登记 → 自动 `AddTrustAnchor`（响应 `anchorsAdded`）；
+    全部发现的根（含本 CA 根）按发现顺序 `LinkProjectRoot` 到归属项目
+    （响应 `rootsLinked`）；新增锚触发 `reverifyAll()`。失败仅记日志不阻断导入
+- 前端（2026-12-03 定稿：**台账分组内显示青色根行**，与 🛡️ 面板信息一致）：
+  - 台账：GroupRows 组头显示「{n} 张证书 + {n} 个信任根」，组内根行
+    （`ProjectRootRow`）排在证书行之前——⚓ 根名（虚线下划线链接，点击打开
+    🛡️ 面板并滚动/高亮对应卡片 2s）+「信任根」标签 + 来源标签（本 CA 根/信任锚）、
+    指纹、序列号（前 10 位）、到期/剩余天数、✅/⏰ 状态；操作仅「下载 PEM」「解除关联」（有确认）。
+    点行展开只读详情，**与证书详情 CertDetail 对齐**（Subject/组织 O/部门 OU/
+    归属项目/签发方/序列号/指纹/算法/类型（根（自签）/中间 CA）/信任锚/
+    生效/到期/SANs/关联时间；PEM 默认收起，「查看/隐藏 PEM」「复制 PEM」
+    「下载 PEM」「解除关联」按钮排）。补充字段由 `handleListProjectRoots`
+    从根证书解析（issuer/serial/O/OU/SANs/isCA/selfSigned，不落库）。青色调
+    （`tr.root-row` 背景/左色条 #14b8a6）区分于普通证书行；折叠分组时根行随之隐藏。
+    平铺模式（单项目或按项目筛选）同样在顶部显示该项目根行；missing 根显示
+    ⚠️「信任根已删除」+ 解除关联。
+  - **指纹去重**：与已关联信任根（非 missing）同项目同指纹的证书不再重复显示
+    普通行（`rootFps`/`ledgerCerts` 派生，分组与平铺一致，组头计数同步）；
+    DB 记录保留，🛡️ 面板仍可管理该锚
+  - RootsPanel：本 CA 根卡片 + 锚卡片「🗂️ 插入项目」→ 行内项目下拉直选
+    （只列未关联项目）；已关联项目以 🗂️ 金色标签展示在根卡片上，点 ✕ 解除
+    （有确认）。关联数据由 App `refresh()` 统一拉取（`projRoots`），面板与台账
+    共享，插入/解除后 `run()` 自动刷新两处。历史孤儿关联（missing）在面板
+    「⚠️ 已失效的项目关联」区单独列出，可一键解除
+- 边界：关联纯属台账展示层，不影响签发/校验/TLS 信任（同 §7.2 边界）
+
+### 7.5 C — 多 CA（每项目独立根，暂缓）
 
 camgr 包用 docker CLI 管理附加 step-ca 实例（容器 + 卷 + 端口 + TOFU 取根 +
 claims 对齐），项目绑定实例后签发/续期/吊销走对应 CA。设计与状态机见
@@ -302,12 +409,12 @@ server/
     │   ├ Renew()              #   X509KeyPair(chain, key) 作 mTLS transport
     │   └ Revoke()             #   OTT sub=十进制序列号，Passive:true
     ├── store/store.go         # SQLite（modernc.org/sqlite，WAL，单连接）：
-    │   │                      #   projects / certificates / trust_anchors 三表（自动迁移）
+    │   │                      #   projects / certificates / trust_anchors / project_roots 四表（自动迁移）
     │   └ ExpiringSoon()       #   到期查询；列表时惰性刷新 expired 状态
     ├── keyvault/              # 私钥保管：AES-256-GCM，主密钥文件（§6 模式 B）
     └── api/                   # /api 端点（Go 1.22 ServeMux 方法+路径参数）
         ├── api.go             #   健康/签发/导入/台账/续期/吊销/私钥/项目/到期
-        └── roots.go           #   信任根面板 + 信任锚 CRUD + matchTrust 链校验（§7）
+        └── roots.go           #   信任根面板 + 信任锚 CRUD + matchTrust 链校验 + 项目↔根关联（§7）
 web/src/
 ├── App.tsx                    # 签发表单 / 导入表单 / 台账表格（筛选/详情）/ 一次性私钥面板 / 到期横幅
 ├── api.ts                     # fetch 封装 + TS 类型 + Blob 下载
@@ -318,6 +425,9 @@ web/src/
 
 设计决策记录：
 - **台账 status 惰性刷新**：查询时 `UPDATE ... WHERE not_after < now`，M1 不引入定时任务（M2 再做扫描）
+- **前端刷新单批提交**：`refresh()` 先取项目列表，再把健康/证书/到期/锚/各项目根
+  放进同一个 `Promise.all`（单项目根查询失败按空处理），到齐后一次性 setState——
+  根行插入与指纹去重和证书列表同帧生效，避免「先证书后根行」的两段式闪动
 - **续期与私钥**：~~模式 A 下服务端无私钥~~ → 已实现 §6 模式 B：托管证书免上传续期（服务端解密代提）；未托管的仍需上传私钥
 - **duration 上限**：受 provisioner claims 约束（step-ca 出厂默认 24h）。已通过
   `step ca provisioner update certquay --x509-max-dur=867240h`（99 年）+ SIGHUP 热加载
@@ -342,10 +452,12 @@ web/src/
 - [ ] 登录鉴权 + 项目级权限
 - [ ] 到期扫描、提醒、自动续期（`renew --daemon` 思路服务端化；模式 B 托管私钥已就绪，可直接解密代提）
 - [x] 证书详情解析展示（SAN / 指纹 / 算法 / Subject DN，行展开面板）
+- [x] 签发用途 / 生效时间 / Subject O/OU（§4.6）
 - [x] 吊销操作（M1 已实现）+ [ ] CRL 展示
 - [x] 到期提醒查询（M1 `/api/expiring` + 前端横幅）
 - [x] 信任根管理 A+B（§7：只读面板 + 外部信任锚登记/删除 + 签名链校验 +
-  锚变更全台账重校验）；[ ] C 多 CA 每项目独立根（camgr，暂缓）
+  锚变更全台账重校验）+ 项目↔根关联（§7.4：插入项目/自动登记与关联/面板项目标签）；
+  [ ] C 多 CA 每项目独立根（camgr，暂缓）
 - [ ] provisioner claims 管理（有效期上限等，当前默认 24h）
 
 ### M3 — 生产化

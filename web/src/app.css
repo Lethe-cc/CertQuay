@@ -61,7 +61,22 @@ main { display: grid; grid-template-columns: 320px 1fr; gap: 16px; align-items: 
 }
 .card-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
 
+/* 侧栏可折叠卡片：点击标题行收起/展开（状态存 localStorage） */
+.collapse-head {
+  cursor: pointer; user-select: none;
+  display: flex; align-items: center; gap: 6px;
+}
+.collapse-head:hover { color: var(--accent); }
+.collapse-caret { font-size: 12px; color: var(--muted); }
+.collapse-head:hover .collapse-caret { color: var(--accent); }
+.collapse-hint { margin-left: auto; color: var(--muted); font-size: 11px; }
+.collapse-head:hover .collapse-hint { color: var(--accent); }
+.card.sign.collapsed { padding-bottom: 12px; }
+.card.sign.collapsed .collapse-head { margin-bottom: 0; }
+.card.sign.collapsed .collapse-body { display: none; }
+
 form label { display: block; margin-bottom: 12px; color: var(--muted); font-size: 13px; }
+.field-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 input, textarea, select {
   display: block; width: 100%; margin-top: 4px;
   background: var(--bg); color: var(--text);
@@ -82,6 +97,12 @@ button.primary:hover { filter: brightness(1.1); }
 button.danger:hover { border-color: var(--red); color: var(--red); }
 
 .hint { color: var(--muted); font-size: 12px; margin: 10px 0 0; }
+
+.conf-import { margin-bottom: 12px; }
+.conf-import button { width: 100%; border-style: dashed; color: var(--muted); }
+.conf-import button:hover { color: var(--accent); }
+.hint.conf-ok { color: var(--green, #4ade80); margin: 6px 0 0; }
+.hint.conf-err { color: var(--red, #f87171); margin: 6px 0 0; }
 
 .filters { display: flex; gap: 6px; flex-wrap: wrap; }
 .chip { border-radius: 999px; padding: 4px 12px; font-size: 12px; }
@@ -122,6 +143,7 @@ td.empty { text-align: center; color: var(--muted); padding: 30px; }
 .group-caret { color: #fde68a; font-size: 13px; }
 .group-name { font-weight: 700; font-size: 14px; color: #fde68a; margin-left: 4px; }
 .group-count { color: #fcd34d; font-size: 12px; margin-left: 10px; }
+.group-count.root-count { color: #5eead4; }
 .group-desc { color: var(--muted); font-size: 12px; margin-left: 10px; font-style: italic; }
 .group-toggle-hint { float: right; color: var(--muted); font-size: 11px; }
 .group-row:hover .group-toggle-hint { color: #fde68a; }
@@ -131,6 +153,21 @@ tr.row.grouped > td:first-child .caret { visibility: hidden; width: 0; margin: 0
 tr.row.grouped > td:first-child .cn::before { content: '└ '; color: #ca8a04; font-weight: normal; }
 tr.detail-row.grouped > td { border-left: 3px solid #ca8a04; }
 tr.row.group-end > td { border-bottom: 1px solid #ca8a04; }
+/* 项目信任根行：青色调区分于普通证书行（只读引用，点根名跳转 🛡️ 面板） */
+tr.row.root-row { background: rgba(20, 184, 166, 0.07); }
+tr.row.root-row:hover { background: rgba(20, 184, 166, 0.14); }
+tr.row.root-row.open { background: rgba(20, 184, 166, 0.12); }
+tr.row.root-row.grouped > td:first-child { border-left-color: #14b8a6; }
+tr.row.root-row.grouped > td:first-child .cn::before { color: #14b8a6; }
+tr.detail-row.root-detail > td { border-left: 3px solid #14b8a6; }
+.root-name-link { color: #5eead4; text-decoration: none; border-bottom: 1px dashed #14b8a680; }
+.root-name-link:hover { color: #99f6e4; border-bottom-style: solid; }
+/* 台账根名链接跳转后，面板内对应卡片短暂高亮 */
+.root-item.flash { animation: root-flash 2s ease-out; border-radius: 6px; }
+@keyframes root-flash {
+  0% { background: rgba(20, 184, 166, 0.35); }
+  100% { background: transparent; }
+}
 .banner.projects { display: block; }
 .projects-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
 .project-list { list-style: none; margin: 0 0 10px; padding: 0; }
@@ -200,19 +237,35 @@ tr.detail-row td { background: #0f172a80; padding: 14px 16px; }
   overflow-y: auto; margin: 0; white-space: pre;
 }
 
-/* 信任根面板 */
+/* 信任根卡片（侧栏，与签发/导入同款可折叠） */
 .roots-chip { color: #5eead4; border-color: #14b8a6; }
-.banner.roots { background: var(--card); }
-.roots-head-ops { display: flex; align-items: center; gap: 10px; }
+.roots-download { margin: 0 0 4px; }
+.roots-download .roots-link { margin-left: 0; }
 .roots-sub { font-size: 13px; color: var(--muted); margin: 14px 0 6px; font-weight: 600; }
 .root-list { list-style: none; margin: 0; padding: 0; }
 .root-item { padding: 8px 0; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 6px; }
 .root-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .root-head .tag { margin-left: 0; }
+/* 窄侧栏内长文本（Subject DN 等）允许折行，不撑破卡片 */
+.card.sign .root-head > * { min-width: 0; overflow-wrap: anywhere; }
+.card.sign .detail-actions { flex-wrap: wrap; }
+.card.sign .anchor-add-ops { flex-wrap: wrap; }
 .root-algo { color: var(--muted); font-size: 12px; }
 .root-validity { color: var(--muted); font-size: 12px; }
 .root-count { color: #5eead4; font-size: 12px; }
 .root-fp { color: var(--muted); word-break: break-all; }
+/* 根卡片上的已关联项目标签（点 ✕ 解除关联） */
+.link-chip {
+  display: inline-flex; align-items: center; gap: 4px;
+  background: #33301c; color: #fde68a; border: 1px solid #ca8a04;
+  border-radius: 999px; padding: 2px 6px 2px 10px; font-size: 12px;
+  max-width: 180px; overflow: hidden; white-space: nowrap;
+}
+.link-chip .chip-x {
+  padding: 0 4px; margin: 0; border: none; background: transparent;
+  color: #fcd34d; font-size: 11px; line-height: 1; border-radius: 999px;
+}
+.link-chip .chip-x:hover { color: #f87171; background: #7f1d1d33; }
 .anchor-value { color: #5eead4; }
 .anchor-add { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
 .anchor-add input, .anchor-add textarea { margin: 0; }

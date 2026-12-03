@@ -1,0 +1,26 @@
+{
+{{- if or .Insecure.User.organization .Insecure.User.organizationalUnit }}
+    "subject": {
+        "commonName": {{ toJson .Subject.CommonName }}
+{{- if .Insecure.User.organization }},
+        "organization": {{ toJson .Insecure.User.organization }}
+{{- end }}
+{{- if .Insecure.User.organizationalUnit }},
+        "organizationalUnit": {{ toJson .Insecure.User.organizationalUnit }}
+{{- end }}
+    },
+{{- else }}
+    "subject": {{ toJson .Subject }},
+{{- end }}
+    "sans": {{ toJson .SANs }},
+{{- if eq (.Insecure.User.purpose | default "both") "server" }}
+    "keyUsage": ["digitalSignature", "keyEncipherment"],
+    "extKeyUsage": ["serverAuth"]
+{{- else if eq (.Insecure.User.purpose | default "both") "client" }}
+    "keyUsage": ["digitalSignature"],
+    "extKeyUsage": ["clientAuth"]
+{{- else }}
+    "keyUsage": ["digitalSignature"],
+    "extKeyUsage": ["serverAuth", "clientAuth"]
+{{- end }}
+}

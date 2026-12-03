@@ -235,9 +235,13 @@ func (c *Client) token(sub string, sans []string, action string) (string, error)
 
 // SignRequest 是签发入参。
 type SignRequest struct {
-	CommonName string
-	SANs       []string // DNS 名 / IP / email / URI
-	Duration   time.Duration
+	CommonName         string
+	Organization       string   // 可选：Subject O（如 ANNAX）
+	OrganizationalUnit string   // 可选：Subject OU（如 Server / Client）
+	SANs               []string // DNS 名 / IP / email / URI
+	Duration           time.Duration
+	Purpose            string    // "server" / "client" / "both"(默认)：经模板变量选择 EKU/KU，需 CA 已配置 deploy/leaf-template.json
+	NotBefore          time.Time // 可选：自定义生效时间（允许过去，替代 faketime 场景）；零值 = 现在
 }
 
 // SignResult 是签发出参。私钥仅在此响应中出现一次（模式 A，不落盘）。
@@ -265,6 +269,12 @@ func (c *Client) Sign(req SignRequest) (*SignResult, error) {
 		sans = []string{req.CommonName}
 	}
 	tmpl := &x509.CertificateRequest{Subject: pkix.Name{CommonName: req.CommonName}}
+	if req.Organization != "" {
+		tmpl.Subject.Organization = []string{req.Organization}
+	}
+	if req.OrganizationalUnit != "" {
+		tmpl.Subject.OrganizationalUnit = []string{req.OrganizationalUnit}
+	}
 	for _, s := range sans {
 		switch {
 		case net.ParseIP(s) != nil:
@@ -291,11 +301,45 @@ func (c *Client) Sign(req SignRequest) (*SignResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	resp, err := c.client.Sign(&api.SignRequest{
+	// NotAfter 相对 NotBefore 计算：显式指定生效时间时，有效期从该时刻起算
+	notBefore := req.NotBefore
+	if notBefore.IsZero() {
+		notBefore = time.Now()
+	}
+	signReq := &api.SignRequest{
 		CsrPEM:   api.CertificateRequest{CertificateRequest: csr},
 		OTT:      ott,
-		NotAfter: api.NewTimeDuration(time.Now().Add(req.Duration)),
-	})
+		NotAfter: api.NewTimeDuration(notBefore.Add(req.Duration)),
+	}
+	if !req.NotBefore.IsZero() {
+		signReq.NotBefore = api.NewTimeDuration(req.NotBefore)
+	}
+	// 用途 / O / OU 经模板变量传给 CA（provisioner 需已配置自定义模板，否则 step-ca 会忽略此字段）。
+	// 注意：JWK provisioner 的模板 .Subject 只含 token 的 CN（CreateTemplateData），
+	// CSR 里的 O/OU 不会进入模板数据，必须经 templateData 显式传递。
+	switch req.Purpose {
+	case "", "server", "client", "both":
+	default:
+		return nil, fmt.Errorf("purpose 非法（server / client / both）: %s", req.Purpose)
+	}
+	tdMap := map[string]string{}
+	if req.Purpose == "server" || req.Purpose == "client" {
+		tdMap["purpose"] = req.Purpose
+	}
+	if req.Organization != "" {
+		tdMap["organization"] = req.Organization
+	}
+	if req.OrganizationalUnit != "" {
+		tdMap["organizationalUnit"] = req.OrganizationalUnit
+	}
+	if len(tdMap) > 0 {
+		td, err := json.Marshal(tdMap)
+		if err != nil {
+			return nil, err
+		}
+		signReq.TemplateData = td
+	}
+	resp, err := c.client.Sign(signReq)
 	if err != nil {
 		return nil, fmt.Errorf("CA 签发失败: %w", err)
 	}

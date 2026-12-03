@@ -77,6 +77,23 @@ docker kill --signal=HUP certquay-step-ca-1   # 热加载新 claims，无需重�
 
 claims 持久化在 `step-data` 卷；**重建 CA 卷后需重新执行**。
 
+### 3.3b 应用用途模板（只需一次，签发区分服务端/客户端及 O/OU 必需）
+
+step-ca 在 provisioner 未配自定义模板时固定签双 EKU（serverAuth+clientAuth）
+且忽略请求里的 templateData。执行以下脚本把 `deploy/leaf-template.json`
+注入 `certquay` provisioner 并重启 CA：
+
+```bash
+./deploy/apply-ca-template.sh          # 幂等，可重复执行；需 docker + python3
+```
+
+之后签发请求可用 `purpose: server|client|both` 选择 EKU/KU（语义对齐
+`test/gen-cert.sh` 的 server_ext / client_ext），并可用
+`organization`/`organizationalUnit` 写入 Subject 的 O/OU（对齐 conf 的
+`[dn]` 段）。模板同样持久化在 `step-data`
+卷，**重建 CA 卷后需与 §3.3 一起重新执行**。未执行时 purpose/O/OU 参数
+不报错，但一律签出双用途、Subject 仅 CN 的证书（与旧行为一致）。
+
 ### 3.4 启动适配层
 
 ```bash

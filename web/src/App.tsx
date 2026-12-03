@@ -1,11 +1,55 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { api, daysLeft, saveText } from './api'
-import type { Certificate, Health, ImportResponse, Project, RootInfo, SignResponse, TrustAnchor, VerifyResult } from './api'
+import { api, daysLeft, saveText, certPurpose } from './api'
+import { parseOpensslConf } from './opensslConf'
+import type { Certificate, Health, ImportResponse, Project, ProjectRoot, RootInfo, SignResponse, TrustAnchor, VerifyResult } from './api'
 import { I18nContext, detectLang, makeT, localizeServerMsg, formatDaysLeft, useI18n, LANG_KEY } from './i18n'
 import type { Lang } from './i18n'
 import './app.css'
 
 type Filter = '' | 'active' | 'revoked' | 'expired'
+
+// 侧栏卡片折叠状态记忆（localStorage）：'1' = 收起，缺省展开
+const SIDE_KEY = 'certquay-side-collapsed'
+function loadSideCollapsed(): Record<string, boolean> {
+  try { return JSON.parse(localStorage.getItem(SIDE_KEY) ?? '{}') } catch { return {} }
+}
+
+// CollapsibleCard 左侧表单卡片：点击标题行收起/展开，内容保持挂载（不丢已填表单）
+// 传 open/onToggle 时为受控模式（如信任根卡片：台账根名跳转需从外部展开）
+function CollapsibleCard({ id, title, children, open: openProp, onToggle }: {
+  id: string; title: string; children: React.ReactNode
+  open?: boolean; onToggle?: () => void
+}) {
+  const { t } = useI18n()
+  const [openState, setOpen] = useState(() => loadSideCollapsed()[id] !== true)
+  const open = openProp ?? openState
+  const toggle = () => {
+    if (onToggle) { onToggle(); return }
+    const next = !open
+    const m = loadSideCollapsed()
+    m[id] = !next
+    localStorage.setItem(SIDE_KEY, JSON.stringify(m))
+    setOpen(next)
+  }
+  return (
+    <section className={open ? 'card sign' : 'card sign collapsed'}>
+      <h2
+        className="collapse-head"
+        onClick={toggle}
+        role="button"
+        tabIndex={0}
+        aria-expanded={open}
+        title={open ? t('折叠') : t('展开')}
+        onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle() } }}
+      >
+        <span className="collapse-caret">{open ? '▾' : '▸'}</span>
+        {title}
+        <span className="collapse-hint">{open ? '➖' : '➕'}</span>
+      </h2>
+      <div className="collapse-body">{children}</div>
+    </section>
+  )
+}
 
 export default function App() {
   const [lang, setLang] = useState<Lang>(detectLang)
@@ -17,8 +61,10 @@ export default function App() {
   const [projects, setProjects] = useState<Project[]>([])
   const [projFilter, setProjFilter] = useState(0) // 0 = 全部项目
   const [showProjects, setShowProjects] = useState(false)
-  const [showRoots, setShowRoots] = useState(false)
+  const [showRoots, setShowRoots] = useState(() => loadSideCollapsed().roots !== true) // 侧栏信任根卡片开合
   const [anchors, setAnchors] = useState<TrustAnchor[]>([])
+  const [projRoots, setProjRoots] = useState<Record<number, ProjectRoot[]>>({}) // 项目关联的信任根（组内以链接展示）
+  const [focusRoot, setFocusRoot] = useState<{ fp: string; n: number } | null>(null) // 跳转定位到面板内某根卡片
   const [collapsed, setCollapsed] = useState<Set<number>>(new Set()) // 折叠的项目分组
   const [filter, setFilter] = useState<Filter>('')
   const [error, setError] = useState('')
@@ -33,18 +79,23 @@ export default function App() {
 
   const refresh = useCallback(async () => {
     try {
-      const [h, list, exp, ps, as] = await Promise.all([
+      // 先拿项目列表，再并行拉其余数据 + 各项目信任根，
+      // 最后一次性提交全部 state：避免台账先渲染旧证书、根行/去重晚一帧插进来的闪动
+      const ps = await api.projects()
+      const [h, list, exp, as, rootLists] = await Promise.all([
         api.health(),
         api.certificates(filter, projFilter),
         api.expiring(7),
-        api.projects(),
         api.anchors(),
+        // 单个项目的根查询失败按空处理，不阻断台账展示
+        Promise.all(ps.map(p => api.projectRoots(p.id).catch(() => [] as ProjectRoot[]))),
       ])
       setHealth(h)
       setCerts(list)
       setExpiring(exp)
       setProjects(ps)
       setAnchors(as)
+      setProjRoots(Object.fromEntries(ps.map((p, i) => [p.id, rootLists[i]])))
       setError('')
     } catch (e) {
       setError((e as Error).message)
@@ -84,17 +135,28 @@ export default function App() {
 
   // 多项目且未按单项目筛选时，台账按项目分组显示（可折叠）
   const grouped = projFilter === 0 && projects.length > 1
+  // 已以信任根行展示的证书（同项目同指纹）不再重复显示普通证书行
+  const rootFps = useMemo(() => {
+    const m: Record<number, Set<string>> = {}
+    for (const [pid, rs] of Object.entries(projRoots)) {
+      m[Number(pid)] = new Set(rs.filter(r => !r.missing).map(r => r.fingerprint))
+    }
+    return m
+  }, [projRoots])
+  const ledgerCerts = useMemo(() =>
+    certs.filter(c => !rootFps[c.projectId]?.has(c.fingerprint)),
+    [certs, rootFps])
   const groups = useMemo(() => {
     const gs = projects
-      .map(p => ({ project: p, certs: certs.filter(c => c.projectId === p.id) }))
-      .filter(g => g.certs.length > 0)
+      .map(p => ({ project: p, certs: ledgerCerts.filter(c => c.projectId === p.id) }))
+      .filter(g => g.certs.length > 0 || (projRoots[g.project.id]?.length ?? 0) > 0)
     const known = new Set(projects.map(p => p.id))
-    const orphans = certs.filter(c => !known.has(c.projectId))
+    const orphans = ledgerCerts.filter(c => !known.has(c.projectId))
     if (orphans.length > 0) {
       gs.push({ project: { id: 0, name: t('未分组'), provisioner: '', description: '', createdAt: '' }, certs: orphans })
     }
     return gs
-  }, [projects, certs, t])
+  }, [projects, ledgerCerts, projRoots, t])
   const toggleGroup = (id: number) => {
     setCollapsed(prev => {
       const next = new Set(prev)
@@ -104,6 +166,27 @@ export default function App() {
     })
   }
 
+  // 侧栏信任根卡片开合（与签发/导入卡片一样记忆到 localStorage）
+  // 注意：副作用不能写在 setState updater 里（StrictMode 双调用会翻转两次）
+  const setRootsOpen = (next: boolean) => {
+    setShowRoots(next)
+    const m = loadSideCollapsed()
+    m.roots = !next
+    localStorage.setItem(SIDE_KEY, JSON.stringify(m))
+  }
+  const toggleRoots = () => setRootsOpen(!showRoots)
+
+  // 台账根链接 → 展开侧栏 🛡️ 卡片并滚动/高亮对应根卡片
+  const jumpToRoot = (fp: string) => {
+    setRootsOpen(true)
+    setFocusRoot(prev => ({ fp, n: (prev?.n ?? 0) + 1 }))
+  }
+
+  // 平铺模式（单项目或按项目筛选）下也展示该项目的信任根行
+  const flatRoots = grouped ? []
+    : projFilter > 0 ? (projRoots[projFilter] ?? [])
+    : projects.length === 1 ? (projRoots[projects[0].id] ?? []) : []
+
   return (
     <I18nContext.Provider value={i18n}>
     <div className="app">
@@ -112,7 +195,7 @@ export default function App() {
         <div className="health">
           <span className={`dot ${health?.ca === 'ok' ? 'ok' : 'bad'}`} />
           CA {health?.ca ?? '…'} · server {health?.server ?? '…'}
-          <button className="chip roots-chip" onClick={() => setShowRoots(v => !v)} title={t('查看本 CA 信任根 / 管理外部信任锚')}>🛡️ {t('信任根')}</button>
+          <button className="chip roots-chip" onClick={toggleRoots} title={t('查看本 CA 信任根 / 管理外部信任锚')}>🛡️ {t('信任根')}</button>
           <button
             className="chip lang-toggle"
             onClick={() => setLang(l => (l === 'zh' ? 'en' : 'zh'))}
@@ -138,19 +221,17 @@ export default function App() {
           onClose={() => setShowProjects(false)}
         />
       )}
-      {showRoots && (
-        <RootsPanel anchors={anchors} certs={certs} busy={busy} run={run} onClose={() => setShowRoots(false)} />
-      )}
-
       <main>
         <div className="side">
+          <RootsPanel anchors={anchors} certs={certs} projects={projects} projRoots={projRoots} focus={focusRoot}
+            busy={busy} run={run} open={showRoots} onToggle={toggleRoots} />
           <SignForm busy={busy} onIssued={setIssued} run={run} vaultOn={health?.keyVault === true} projects={projects} />
           <ImportForm busy={busy} run={run} projects={projects} />
         </div>
 
         <section className="card">
           <div className="card-head">
-            <h2>{t('证书台账')}</h2>
+            <h2>📒 {t('证书台账')}</h2>
             <div className="filters">
               <select
                 className="proj-filter"
@@ -189,7 +270,7 @@ export default function App() {
               </tr>
             </thead>
             <tbody>
-              {certs.length === 0 && (
+              {ledgerCerts.length === 0 && flatRoots.length === 0 && (
                 <tr><td colSpan={5} className="empty">{t('暂无证书，先在左侧签发一张')}</td></tr>
               )}
               {grouped ? groups.map(g => (
@@ -203,10 +284,24 @@ export default function App() {
                   run={run}
                   projects={projects}
                   anchors={anchors}
+                  roots={projRoots[g.project.id] ?? []}
+                  onRootClick={jumpToRoot}
                 />
-              )) : certs.map(c => (
-                <CertRow key={c.id} cert={c} busy={busy} run={run} projects={projects} anchors={anchors} />
-              ))}
+              )) : (
+                <>
+                  {flatRoots.map(r => {
+                    const pid = projFilter > 0 ? projFilter : projects[0].id
+                    return (
+                      <ProjectRootRow key={r.fingerprint} root={r} projectId={pid}
+                        projectName={projects.find(p => p.id === pid)?.name ?? `#${pid}`}
+                        busy={busy} run={run} onRootClick={jumpToRoot} />
+                    )
+                  })}
+                  {ledgerCerts.map(c => (
+                    <CertRow key={c.id} cert={c} busy={busy} run={run} projects={projects} anchors={anchors} />
+                  ))}
+                </>
+              )}
             </tbody>
           </table>
           <p className="hint">{t('💡 点击证书行可展开查看详细信息（Subject / 指纹 / 算法 / PEM）')}</p>
@@ -227,32 +322,86 @@ function SignForm({ busy, onIssued, run, vaultOn, projects }: {
   vaultOn: boolean
   projects: Project[]
 }) {
-  const { t } = useI18n()
+  const { t, lang } = useI18n()
   const [cn, setCn] = useState('')
+  const [org, setOrg] = useState('')
+  const [ou, setOu] = useState('')
   const [sans, setSans] = useState('')
   const [duration, setDuration] = useState('24h')
+  const [purpose, setPurpose] = useState('both')
+  const [notBefore, setNotBefore] = useState('')
   const [escrow, setEscrow] = useState(true)
   const [projectId, setProjectId] = useState(0)
+  const [confMsg, setConfMsg] = useState('')
+  const [confErr, setConfErr] = useState('')
+  const confRef = useRef<HTMLInputElement>(null)
+
+  // 从 OpenSSL req 配置（san.conf）一键填充：CN / O / OU / SANs / 用途
+  const loadConf = async (f: File) => {
+    setConfMsg('')
+    setConfErr('')
+    try {
+      if (f.size > 256 * 1024) throw new Error(t('配置文件超过 256KB'))
+      const r = parseOpensslConf(await f.text())
+      if (r.commonName !== undefined) setCn(r.commonName)
+      if (r.organization !== undefined) setOrg(r.organization)
+      if (r.organizationalUnit !== undefined) setOu(r.organizationalUnit)
+      if (r.sans?.length) setSans(r.sans.join(', '))
+      if (r.purpose) setPurpose(r.purpose)
+      const sep = lang === 'zh' ? '；' : '; '
+      const warn = r.warnings.length ? sep + r.warnings.map(w => t(w, r.warningVars)).join(sep) : ''
+      setConfMsg(t('✅ 已导入 {name}：{fields}{warn}', { name: f.name, fields: r.filled.join(lang === 'zh' ? '、' : ', '), warn }))
+    } catch (err) {
+      setConfErr(t('⚠️ 配置导入失败：{msg}', { msg: err instanceof Error ? err.message : String(err) }))
+    }
+    if (confRef.current) confRef.current.value = '' // 允许重选同一文件
+  }
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault()
     const sanList = sans.split(/[,\s]+/).map(s => s.trim()).filter(Boolean)
     void run(async () => {
-      const resp = await api.sign({ commonName: cn.trim(), sans: sanList, duration, escrowKey: escrow, projectId: projectId || undefined })
+      const resp = await api.sign({
+        commonName: cn.trim(), sans: sanList, duration, escrowKey: escrow,
+        projectId: projectId || undefined,
+        purpose: purpose === 'both' ? undefined : purpose,
+        notBefore: notBefore ? new Date(notBefore).toISOString() : undefined,
+        organization: org.trim() || undefined,
+        organizationalUnit: ou.trim() || undefined,
+      })
       onIssued(resp)
       setCn('')
       setSans('')
+      setNotBefore('')
     })
   }
 
   return (
-    <section className="card sign">
-      <h2>{t('签发证书')}</h2>
+    <CollapsibleCard id="sign" title={`🔏 ${t('签发证书')}`}>
+      <div className="conf-import">
+        <button type="button" onClick={() => confRef.current?.click()}>
+          {t('📄 从 OpenSSL 配置导入（san.conf）')}
+        </button>
+        <input ref={confRef} type="file" accept=".conf,.cnf,.ini,.txt" hidden
+          onChange={e => { const f = e.target.files?.[0]; if (f) void loadConf(f) }} />
+        {confMsg && <p className="hint conf-ok">{confMsg}</p>}
+        {confErr && <p className="hint conf-err">{confErr}</p>}
+      </div>
       <form onSubmit={submit}>
         <label>
           Common Name *
           <input value={cn} onChange={e => setCn(e.target.value)} placeholder={t('如 svc-a.internal')} required />
         </label>
+        <div className="field-pair">
+          <label>
+            {t('组织 O（可选）')}
+            <input value={org} onChange={e => setOrg(e.target.value)} placeholder="ANNAX" />
+          </label>
+          <label>
+            {t('部门 OU（可选）')}
+            <input value={ou} onChange={e => setOu(e.target.value)} placeholder="Server / Client" />
+          </label>
+        </div>
         <label>
           {t('SANs（逗号/空格分隔，支持 DNS / IP / email）')}
           <textarea value={sans} onChange={e => setSans(e.target.value)} rows={3}
@@ -270,6 +419,18 @@ function SignForm({ busy, onIssued, run, vaultOn, projects }: {
             <option value="87600h">{t('10 年')}</option>
             <option value="867240h">{t('99 年（上限）')}</option>
           </select>
+        </label>
+        <label>
+          {t('用途')}
+          <select value={purpose} onChange={e => setPurpose(e.target.value)}>
+            <option value="both">{t('通用（服务端 + 客户端）')}</option>
+            <option value="server">{t('服务端（serverAuth）')}</option>
+            <option value="client">{t('客户端（clientAuth）')}</option>
+          </select>
+        </label>
+        <label>
+          {t('生效时间（可选，缺省立即生效；可回溯过去）')}
+          <input type="datetime-local" value={notBefore} onChange={e => setNotBefore(e.target.value)} />
         </label>
         {projects.length > 1 && (
           <label>
@@ -292,10 +453,11 @@ function SignForm({ busy, onIssued, run, vaultOn, projects }: {
         </button>
       </form>
       <p className="hint">{t('密钥对由服务端生成（ECDSA P-256）。')}
+        {t('用途需 CA 已应用 deploy/apply-ca-template.sh；未应用时一律签双用途。')}
         {vaultOn
           ? t('托管时私钥用主密钥 AES-256-GCM 加密后入库；取消勾选则仅下发一次。')
           : t('私钥仅随签发响应下发一次，服务端不保存。')}</p>
-    </section>
+    </CollapsibleCard>
   )
 }
 
@@ -375,8 +537,7 @@ function ImportForm({ busy, run, projects }: {
   }
 
   return (
-    <section className="card sign">
-      <h2>{t('导入外部证书')}</h2>
+    <CollapsibleCard id="import" title={`📥 ${t('导入外部证书')}`}>
       <form onSubmit={submit}>
         <div
           className={dragging ? 'dropzone dragging' : 'dropzone'}
@@ -441,11 +602,18 @@ function ImportForm({ busy, run, projects }: {
               list: result.skipped.map(s => t('{cn}（{reason}）', { cn: s.commonName, reason: localizeServerMsg(s.reason, lang) })).join(sep),
             })}</p>
           )}
+          {(result.anchorsAdded?.length ?? 0) > 0 && (
+            <p className="ok">{t('⚓ 已自动登记信任锚：{list}（存量证书已重新校验）', { list: result.anchorsAdded!.join(sep) })}</p>
+          )}
+          {(result.rootsLinked?.length ?? 0) > 0 && (
+            <p className="ok">{t('🛡️ 已自动关联信任根到项目：{list}', { list: result.rootsLinked!.join(sep) })}</p>
+          )}
         </div>
       )}
       <p className="hint">{t('仅纳管台账（列表 / 到期提醒 / 下载）。外部证书非本 CA 签发，不能续期或吊销。 导入只提取证书，')}
         <b>{t('私钥不随导入入库')}</b>{t('；需要保管时导入后在台账行点「托管私钥」单独上传（加密存储）。')}</p>
-    </section>
+      <p className="hint">{t('💡 导入内容中的自签根 CA 会自动登记为信任锚，并关联到归属项目（🛡️ 信任根面板查看）；本 CA 根在签发时自动关联。')}</p>
+    </CollapsibleCard>
   )
 }
 
@@ -556,16 +724,19 @@ function ProjectsPanel({ projects, certs, busy, run, onClose }: {
   )
 }
 
-// 项目分组：标题行（点击折叠/展开）+ 组内证书行（分组时行内不再重复项目标签）
-function GroupRows({ project: p, certs, collapsed, onToggle, busy, run, projects, anchors }: {
+// 项目分组：标题行（点击折叠/展开）+ 组内信任根行（青色区分，只读引用）+ 证书行。
+// 根行与 🛡️ 面板保持一致的信息展示，点根名可跳转定位到面板对应卡片。
+function GroupRows({ project: p, certs, roots, collapsed, onToggle, busy, run, projects, anchors, onRootClick }: {
   project: Project
   certs: Certificate[]
+  roots: ProjectRoot[]
   collapsed: boolean
   onToggle: () => void
   busy: boolean
   run: (fn: () => Promise<unknown>) => Promise<void>
   projects: Project[]
   anchors: TrustAnchor[]
+  onRootClick: (fp: string) => void
 }) {
   const { t } = useI18n()
   return (
@@ -575,13 +746,124 @@ function GroupRows({ project: p, certs, collapsed, onToggle, busy, run, projects
           <span className="caret group-caret">{collapsed ? '▸' : '▾'}</span>
           <span className="group-name">🗂️ {p.name}</span>
           <span className="group-count">{t('{n} 张证书', { n: certs.length })}</span>
+          {roots.length > 0 && <span className="group-count root-count">{t('{n} 个信任根', { n: roots.length })}</span>}
           {p.description && <span className="group-desc">{p.description}</span>}
           <span className="group-toggle-hint" title={collapsed ? t('展开') : t('折叠')} aria-label={collapsed ? t('展开') : t('折叠')}>{collapsed ? '➕' : '➖'}</span>
         </td>
       </tr>
+      {!collapsed && roots.map((r, i) => (
+        <ProjectRootRow key={r.fingerprint} root={r} projectId={p.id} projectName={p.name} busy={busy} run={run}
+          onRootClick={onRootClick} grouped lastInGroup={certs.length === 0 && i === roots.length - 1} />
+      ))}
       {!collapsed && certs.map((c, i) => (
         <CertRow key={c.id} cert={c} busy={busy} run={run} projects={projects} anchors={anchors} hideProjectTag grouped lastInGroup={i === certs.length - 1} />
       ))}
+    </>
+  )
+}
+
+// 项目信任根行：与 🛡️ 面板同源的只读引用（不复制 PEM），青色色调区分于普通证书行。
+// 展开详情与证书行 CertDetail 对齐（Subject/O/OU/签发方/序列号/类型/SANs/时间 + PEM 操作）。
+// 操作：下载 PEM + 解除关联；点根名跳转面板；missing 时显示 ⚠️ 供清理孤儿引用。
+function ProjectRootRow({ root: r, projectId, projectName, busy, run, onRootClick, grouped = false, lastInGroup = false }: {
+  root: ProjectRoot
+  projectId: number
+  projectName: string
+  busy: boolean
+  run: (fn: () => Promise<unknown>) => Promise<void>
+  onRootClick: (fp: string) => void
+  grouped?: boolean
+  lastInGroup?: boolean
+}) {
+  const { t } = useI18n()
+  const [open, setOpen] = useState(false)
+  const [showPem, setShowPem] = useState(false)
+  const expired = !r.missing && new Date(r.notAfter).getTime() < Date.now()
+  const days = r.missing ? 0 : daysLeft(r.notAfter)
+  const unlink = () => {
+    const msg = r.missing
+      ? t('解除与项目的关联？该根已不在信任根列表中（清理孤儿引用）。')
+      : t('解除与项目的关联？仅移除引用，不删除信任根本身。')
+    if (window.confirm(msg)) void run(() => api.unlinkProjectRoot(projectId, r.fingerprint))
+  }
+  const rowCls = ['row', 'root-row', open ? 'open' : '', grouped ? 'grouped' : '', grouped && lastInGroup ? 'group-end' : ''].filter(Boolean).join(' ')
+  return (
+    <>
+    <tr className={rowCls} onClick={() => { if (!r.missing) setOpen(v => !v) }}>
+      <td>
+        <div className="cn">
+          <span className="caret">{r.missing ? '' : open ? '▾' : '▸'}</span>
+          <a href="#" className="root-name-link"
+            title={r.missing ? t('对应的信任锚已被删除，去 🛡️ 面板清理关联') : t('在 🛡️ 信任根面板中查看该根')}
+            onClick={e => { e.preventDefault(); e.stopPropagation(); onRootClick(r.fingerprint) }}>
+            ⚓ {r.missing ? r.fingerprint.slice(0, 16) + '…' : (r.commonName || r.name)}
+          </a>
+          <span className="tag anchor">{t('信任根')}</span>
+          {r.missing
+            ? <span className="tag external">⚠️ {t('信任根已删除')}</span>
+            : <span className="tag ca">{r.source === 'ca' ? t('本 CA 根') : t('信任锚')}</span>}
+        </div>
+        <div className="sans mono">{r.fingerprint}</div>
+      </td>
+      <td className="mono" title={r.serial}>{r.missing || !r.serial ? '—' : `${r.serial.slice(0, 10)}…`}</td>
+      <td>
+        {r.missing ? '—' : (
+          <>
+            <div>{new Date(r.notAfter).toLocaleString()}</div>
+            {!expired && <div className={days <= 1 ? 'days urgent' : 'days'} title={t('剩 {n} 天', { n: days })}>{formatDaysLeft(days, t)}</div>}
+          </>
+        )}
+      </td>
+      <td><span className={`status ${r.missing ? 'revoked' : expired ? 'expired' : 'active'}`}
+        title={r.missing ? t('信任根已删除') : expired ? t('已过期') : t('有效')}
+        aria-label={r.missing ? t('信任根已删除') : expired ? t('已过期') : t('有效')}
+      >{r.missing ? '⚠️' : expired ? '⏰' : '✅'}</span></td>
+      <td className="ops" onClick={e => e.stopPropagation()}>
+        {!r.missing && (
+          <button onClick={() => saveText(`${r.commonName || r.name || 'root'}.pem`, r.certPem)}>{t('下载 PEM')}</button>
+        )}
+        <button disabled={busy} className="danger ghost" onClick={unlink}
+          title={t('仅解除项目引用，不删除信任根')}>{t('解除关联')}</button>
+      </td>
+    </tr>
+    {open && !r.missing && (
+      <tr className={grouped ? 'detail-row grouped root-detail' : 'detail-row root-detail'}>
+        <td colSpan={5}>
+          <div className="cert-detail">
+            <div className="detail-grid">
+              <div className="detail-item"><span className="detail-label">Subject</span><span className="detail-value mono">{r.subject || `CN=${r.commonName}`}</span></div>
+              {(r.organization ?? []).length > 0 && <div className="detail-item"><span className="detail-label">{t('组织 O')}</span><span className="detail-value mono">{(r.organization ?? []).join(', ')}</span></div>}
+              {(r.organizationalUnit ?? []).length > 0 && <div className="detail-item"><span className="detail-label">{t('部门 OU')}</span><span className="detail-value mono">{(r.organizationalUnit ?? []).join(', ')}</span></div>}
+              <div className="detail-item"><span className="detail-label">{t('归属项目')}</span><span className="detail-value">{projectName}</span></div>
+              <div className="detail-item"><span className="detail-label">{t('签发方')}</span><span className="detail-value mono">{r.issuer || '—'}</span></div>
+              <div className="detail-item"><span className="detail-label">{t('序列号')}</span><span className="detail-value mono">{r.serial || '—'}</span></div>
+              <div className="detail-item"><span className="detail-label">{t('SHA256 指纹')}</span><span className="detail-value mono fingerprint">{r.fingerprint}</span></div>
+              <div className="detail-item"><span className="detail-label">{t('公钥算法')}</span><span className="detail-value">{r.keyAlgorithm || '—'}</span></div>
+              <div className="detail-item"><span className="detail-label">{t('类型')}</span><span className="detail-value">{r.selfSigned ? t('根（自签）') : r.isCA ? t('中间 CA') : t('CA 证书')}</span></div>
+              {!r.selfSigned && certPurpose(r.certPem) && <div className="detail-item"><span className="detail-label">{t('用途')}</span><span className="detail-value">{{
+                server: t('服务端（serverAuth）'),
+                client: t('客户端（clientAuth）'),
+                both: t('通用（服务端 + 客户端）'),
+              }[certPurpose(r.certPem) as 'server' | 'client' | 'both']}</span></div>}
+              <div className="detail-item"><span className="detail-label">{t('信任锚')}</span><span className="detail-value anchor-value">⚓ {r.source === 'ca' ? t('本 CA 根') : (r.commonName || r.name)}</span></div>
+              <div className="detail-item"><span className="detail-label">{t('生效时间')}</span><span className="detail-value">{new Date(r.notBefore).toLocaleString()}</span></div>
+              <div className="detail-item"><span className="detail-label">{t('到期时间')}</span><span className="detail-value">{new Date(r.notAfter).toLocaleString()}</span></div>
+              <div className="detail-item"><span className="detail-label">SANs</span><span className="detail-value">{(r.sans ?? []).join(', ') || '—'}</span></div>
+              <div className="detail-item"><span className="detail-label">{t('关联时间')}</span><span className="detail-value">{new Date(r.createdAt).toLocaleString()}</span></div>
+            </div>
+            <div className="detail-actions">
+              <button onClick={() => setShowPem(v => !v)}>{showPem ? t('隐藏 PEM') : t('查看 PEM')}</button>
+              <button onClick={() => void navigator.clipboard.writeText(r.certPem)}>{t('复制 PEM')}</button>
+              <button onClick={() => saveText(`${r.commonName || r.name || 'root'}.pem`, r.certPem)}>{t('下载 PEM')}</button>
+              <button disabled={busy} className="danger ghost" onClick={unlink}
+                title={t('仅解除项目引用，不删除信任根')}>{t('解除关联')}</button>
+            </div>
+            {showPem && <pre className="pem">{r.certPem.trim()}</pre>}
+            <p className="hint">{t('💡 信任根为只读引用，来自 🛡️ 信任根列表；在面板中可插入其他项目或管理信任锚。')}</p>
+          </div>
+        </td>
+      </tr>
+    )}
     </>
   )
 }
@@ -607,6 +889,8 @@ function CertRow({ cert: c, busy, run, projects, anchors, hideProjectTag = false
   const days = daysLeft(c.notAfter)
   const projectName = projects.find(p => p.id === c.projectId)?.name ?? `#${c.projectId}`
   const anchorName = c.anchorId > 0 ? anchors.find(a => a.id === c.anchorId)?.name ?? `#${c.anchorId}` : ''
+  // 非外部证书必然由本 CA 签发（anchorId=0 表示命中本 CA 根），统一展示 ⚓ 本 CA 根
+  const trustTag = anchorName || (!c.external ? t('本 CA 根') : '')
 
   const toggle = async () => {
     const next = !open
@@ -669,7 +953,7 @@ function CertRow({ cert: c, busy, run, projects, anchors, hideProjectTag = false
           {projects.length > 1 && !hideProjectTag && <span className="tag project" title={t('归属项目：{name}', { name: projectName })}>{projectName}</span>}
           {c.external && <span className="tag external" title={t('签发方：{issuer}', { issuer: c.issuer })}>{t('外部')}</span>}
           {c.isCA && <span className="tag ca">CA</span>}
-          {anchorName && <span className="tag anchor" title={t('签名链已校验，命中信任锚：{name}', { name: anchorName })}>⚓{anchorName}</span>}
+          {trustTag && <span className="tag anchor" title={t('签名链已校验，命中信任根：{name}', { name: trustTag })}>⚓{trustTag}</span>}
           {c.keyEscrowed && <span className="tag key" title={t('私钥已加密托管，可下载/免上传续期')}>{t('🔐私钥')}</span>}
         </div>
         <div className="sans">{(c.sans ?? []).join(', ')}</div>
@@ -774,12 +1058,19 @@ function CertDetail({ cert: c, projectName, anchors, busy, run }: {
     <div className="cert-detail">
       <div className="detail-grid">
         {item('Subject', <span className="mono">{c.subject || `CN=${c.commonName}`}</span>)}
+        {(c.organization ?? []).length > 0 && item(t('组织 O'), <span className="mono">{(c.organization ?? []).join(', ')}</span>)}
+        {(c.organizationalUnit ?? []).length > 0 && item(t('部门 OU'), <span className="mono">{(c.organizationalUnit ?? []).join(', ')}</span>)}
         {item(t('归属项目'), projectName)}
         {item(t('签发方'), <span className="mono">{c.issuer || '—'}</span>)}
         {item(t('序列号'), <span className="mono">{c.serial}</span>)}
         {item(t('SHA256 指纹'), <span className="mono fingerprint">{c.fingerprint}</span>)}
         {item(t('公钥算法'), c.keyAlgorithm || '—')}
         {item(t('类型'), c.isCA ? t('CA 证书') : c.external ? t('外部叶子证书（仅纳管）') : t('本 CA 签发叶子证书'))}
+        {!c.isCA && certPurpose(c.certPem) && item(t('用途'), {
+          server: t('服务端（serverAuth）'),
+          client: t('客户端（clientAuth）'),
+          both: t('通用（服务端 + 客户端）'),
+        }[certPurpose(c.certPem) as 'server' | 'client' | 'both'])}
         {anchorName && item(t('信任锚'), <span className="anchor-value">⚓ {anchorName}</span>)}
         {item(t('生效时间'), new Date(c.notBefore).toLocaleString())}
         {item(t('到期时间'), new Date(c.notAfter).toLocaleString())}
@@ -805,13 +1096,19 @@ function CertDetail({ cert: c, projectName, anchors, busy, run }: {
   )
 }
 
-// RootsPanel 信任根面板：上半区展示本 CA 根链（只读），下半区管理外部信任锚。
-function RootsPanel({ anchors, certs, busy, run, onClose }: {
+// RootsPanel 信任根卡片（侧栏，与签发/导入同款可折叠）：上半区展示本 CA 根链（只读），下半区管理外部信任锚。
+// 每张根卡片可「插入项目」建立关联（幂等，不复制 PEM），并以项目标签展示/解除关联；
+// 台账分组内以根链接展示，点击跳转定位到这里的对应卡片（focus 高亮）。
+function RootsPanel({ anchors, certs, projects, projRoots, focus, busy, run, open, onToggle }: {
   anchors: TrustAnchor[]
   certs: Certificate[]
+  projects: Project[]
+  projRoots: Record<number, ProjectRoot[]>
+  focus: { fp: string; n: number } | null
   busy: boolean
   run: (fn: () => Promise<unknown>) => Promise<void>
-  onClose: () => void
+  open: boolean
+  onToggle: () => void
 }) {
   const { t } = useI18n()
   const [roots, setRoots] = useState<RootInfo[] | null>(null)
@@ -820,12 +1117,90 @@ function RootsPanel({ anchors, certs, busy, run, onClose }: {
   const [name, setName] = useState('')
   const [pem, setPem] = useState('')
   const fileRef = useRef<HTMLInputElement>(null)
+  const [flashFp, setFlashFp] = useState('') // 跳转定位时短暂高亮的根指纹
 
   useEffect(() => {
     api.rootsInfo().then(setRoots).catch(e => setLoadErr((e as Error).message))
   }, [])
 
+  // 指纹 → 已关联项目 ID；孤儿关联（missing）单独列出供清理
+  const links = useMemo(() => {
+    const m: Record<string, number[]> = {}
+    for (const [pid, rs] of Object.entries(projRoots)) {
+      for (const r of rs) if (!r.missing) (m[r.fingerprint] ??= []).push(Number(pid))
+    }
+    return m
+  }, [projRoots])
+  const orphans = useMemo(() =>
+    Object.entries(projRoots).flatMap(([pid, rs]) =>
+      rs.filter(r => r.missing).map(r => ({ projectId: Number(pid), fingerprint: r.fingerprint }))),
+    [projRoots])
+
+  // 台账根链接跳转：滚动到对应卡片并短暂高亮（卡片收起时内容不可见，跳过）
+  useEffect(() => {
+    if (!focus || !open) return
+    const el = document.getElementById(`root-card-${focus.fp}`)
+    if (el && el.offsetParent !== null) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      setFlashFp(focus.fp)
+      const timer = setTimeout(() => setFlashFp(''), 2000)
+      return () => clearTimeout(timer)
+    }
+  }, [focus, roots, open])
+
   const anchorCount = (id: number) => certs.filter(c => c.anchorId === id).length
+  // 插入项目：把信任根关联到所选项目（后端幂等，重复插入无副作用）
+  const [linkFp, setLinkFp] = useState('') // 正在选项目的根指纹
+  const linkTo = (fp: string, projectId: number) => {
+    setLinkFp('')
+    if (projectId > 0) void run(() => api.linkProjectRoot(projectId, fp))
+  }
+  const unlinkFrom = (fp: string, projectId: number, orphan = false) => {
+    const pname = projects.find(p => p.id === projectId)?.name ?? `#${projectId}`
+    const msg = orphan
+      ? t('解除项目 {name} 与信任根 {root} 的关联？该根已不在信任根列表中（清理孤儿引用）。', { name: pname, root: fp.slice(0, 12) + '…' })
+      : t('解除与项目 {name} 的关联？不影响信任根列表与证书校验。', { name: pname })
+    if (window.confirm(msg)) {
+      void run(() => api.unlinkProjectRoot(projectId, fp))
+    }
+  }
+  const linkControl = (fp: string) => {
+    const linked = links[fp] ?? []
+    const remaining = projects.filter(p => !linked.includes(p.id))
+    return (
+      <>
+        {linked.map(pid => {
+          const p = projects.find(x => x.id === pid)
+          return (
+            <span key={pid} className="link-chip" title={t('已关联到项目，点 ✕ 解除')}>
+              🗂️ {p?.name ?? `#${pid}`}
+              <button className="chip-x" disabled={busy} onClick={() => unlinkFrom(fp, pid)}
+                title={t('解除关联')} aria-label={t('解除关联')}>✕</button>
+            </span>
+          )
+        })}
+        {remaining.length > 0 && (linkFp === fp ? (
+          <select
+            className="move-select"
+            autoFocus
+            defaultValue=""
+            disabled={busy}
+            title={t('选择目标项目')}
+            onChange={e => linkTo(fp, Number(e.target.value))}
+            onBlur={() => setLinkFp('')}
+          >
+            <option value="" disabled>{t('插入到项目…')}</option>
+            {remaining.map(p => (
+              <option key={p.id} value={p.id}>{p.name}</option>
+            ))}
+          </select>
+        ) : (
+          <button disabled={busy} onClick={() => setLinkFp(fp)}
+            title={t('把该信任根关联到项目（在 🛡️ 面板按项目管理）')}>🗂️ {t('插入项目')}</button>
+        ))}
+      </>
+    )
+  }
   const add = (e: React.FormEvent) => {
     e.preventDefault()
     void run(async () => {
@@ -854,7 +1229,7 @@ function RootsPanel({ anchors, certs, busy, run, onClose }: {
   }
 
   const rootCard = (r: RootInfo) => (
-    <li key={r.fingerprint} className="root-item">
+    <li key={r.fingerprint} id={`root-card-${r.fingerprint}`} className={flashFp === r.fingerprint ? 'root-item flash' : 'root-item'}>
       <div className="root-head">
         <b>{r.commonName || r.subject}</b>
         <span className={r.selfSigned ? 'tag anchor' : 'tag ca'}>{r.selfSigned ? t('根（自签）') : t('中间 CA')}</span>
@@ -870,31 +1245,48 @@ function RootsPanel({ anchors, certs, busy, run, onClose }: {
         </button>
         <button onClick={() => void navigator.clipboard.writeText(r.fingerprint)}>{t('复制指纹')}</button>
         <button onClick={() => saveText(`${r.commonName || 'root'}.pem`, r.certPem)}>{t('下载 PEM')}</button>
+        {r.selfSigned && linkControl(r.fingerprint)}
       </div>
       {pemOpen === r.fingerprint && <pre className="pem">{r.certPem.trim()}</pre>}
     </li>
   )
 
   return (
-    <div className="banner roots">
-      <div className="projects-head">
-        <b>🛡️ {t('信任根')}</b>
-        <span className="roots-head-ops">
-          <a href={api.rootsUrl} className="roots-link">{t('下载信任根')}</a>
-          <button onClick={onClose}>{t('关闭')}</button>
-        </span>
-      </div>
+    <CollapsibleCard id="roots" title={`🛡️ ${t('信任根')}`} open={open} onToggle={onToggle}>
+      <p className="hint roots-download"><a href={api.rootsUrl} className="roots-link">{t('下载信任根')}</a></p>
 
       <h3 className="roots-sub">{t('本 CA 根链')}</h3>
       {loadErr && <p className="skip">⚠️ {loadErr}</p>}
       {!roots && !loadErr && <p className="hint">{t('加载中…')}</p>}
       {roots && <ul className="root-list">{roots.map(rootCard)}</ul>}
 
+      {orphans.length > 0 && (
+        <>
+          <h3 className="roots-sub">⚠️ {t('已失效的项目关联')}</h3>
+          <ul className="root-list">
+            {orphans.map(o => (
+              <li key={`${o.projectId}-${o.fingerprint}`} id={`root-card-${o.fingerprint}`} className={flashFp === o.fingerprint ? 'root-item flash' : 'root-item'}>
+                <div className="root-head">
+                  <span className="mono">{o.fingerprint.slice(0, 16)}…</span>
+                  <span className="tag external">{t('信任根已删除')}</span>
+                  <span className="project-ops">
+                    <button disabled={busy} className="danger ghost"
+                      onClick={() => unlinkFrom(o.fingerprint, o.projectId, true)}>
+                      {t('解除关联')}
+                    </button>
+                  </span>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+
       <h3 className="roots-sub">{t('外部信任锚')}</h3>
       {anchors.length === 0 && <p className="hint">{t('尚未登记。粘贴外部项目的根 CA 证书（自签），即可对导入证书做链校验。')}</p>}
       <ul className="root-list">
         {anchors.map(a => (
-          <li key={a.id} className="root-item">
+          <li key={a.id} id={`root-card-${a.fingerprint}`} className={flashFp === a.fingerprint ? 'root-item flash' : 'root-item'}>
             <div className="root-head">
               <b>⚓ {a.name}</b>
               <span className="root-algo mono" title={a.subject}>{a.subject}</span>
@@ -906,6 +1298,8 @@ function RootsPanel({ anchors, certs, busy, run, onClose }: {
                 <button onClick={() => setPemOpen(v => (v === a.fingerprint ? '' : a.fingerprint))}>
                   {pemOpen === a.fingerprint ? t('隐藏 PEM') : t('查看 PEM')}
                 </button>
+                <button onClick={() => saveText(`${a.name || 'anchor'}.pem`, a.certPem)}>{t('下载 PEM')}</button>
+                {linkControl(a.fingerprint)}
                 <button disabled={busy} className="danger ghost" onClick={() => del(a)}>{t('删除')}</button>
               </span>
             </div>
@@ -926,6 +1320,7 @@ function RootsPanel({ anchors, certs, busy, run, onClose }: {
         </div>
       </form>
       <p className="hint">{t('💡 登记信任锚只影响台账链校验结论（行内 ⚓ 标记），不改变系统 TLS 信任，也不能让外部证书在此续期/吊销。')}</p>
-    </div>
+      <p className="hint">{t('💡 「插入项目」把根关联到项目（卡片上显示 🗂️ 项目标签，点 ✕ 解除）；台账分组内以青色根行展示（点根名跳转到这里）；导入时发现的自签根会自动登记并关联，本 CA 根在签发时自动关联。')}</p>
+    </CollapsibleCard>
   )
 }

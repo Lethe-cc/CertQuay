@@ -49,6 +49,9 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/projects", s.handleCreateProject)
 	mux.HandleFunc("PUT /api/projects/{id}", s.handleUpdateProject)
 	mux.HandleFunc("DELETE /api/projects/{id}", s.handleDeleteProject)
+	mux.HandleFunc("GET /api/projects/{id}/roots", s.handleListProjectRoots)
+	mux.HandleFunc("POST /api/projects/{id}/roots", s.handleLinkProjectRoot)
+	mux.HandleFunc("DELETE /api/projects/{id}/roots/{fp}", s.handleUnlinkProjectRoot)
 	mux.HandleFunc("GET /api/certificates", s.handleListCerts)
 	mux.HandleFunc("POST /api/certificates", s.handleSignCert)
 	mux.HandleFunc("POST /api/certificates/import", s.handleImportCert)
@@ -227,6 +230,7 @@ func (s *Server) handleMoveCert(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rec, _ := s.store.CertificateByID(id)
+	fillSubjectParts(rec)
 	writeJSON(w, http.StatusOK, rec)
 }
 
@@ -244,15 +248,22 @@ func (s *Server) handleListCerts(w http.ResponseWriter, r *http.Request) {
 	if certs == nil {
 		certs = []store.Certificate{}
 	}
+	for i := range certs {
+		fillSubjectParts(&certs[i])
+	}
 	writeJSON(w, http.StatusOK, certs)
 }
 
 type signRequest struct {
-	CommonName string   `json:"commonName"`
-	SANs       []string `json:"sans"`
-	Duration   string   `json:"duration"` // Go duration，如 "720h"、"867240h"(99年)；默认 24h；上限受 provisioner maxTLSCertDuration 约束
-	ProjectID  int64    `json:"projectId"`
-	EscrowKey  *bool    `json:"escrowKey"` // 默认 true（vault 启用时）；false = 仅下发一次不入库
+	CommonName         string   `json:"commonName"`
+	Organization       string   `json:"organization"`       // 可选 Subject O
+	OrganizationalUnit string   `json:"organizationalUnit"` // 可选 Subject OU
+	SANs               []string `json:"sans"`
+	Duration           string   `json:"duration"` // Go duration，如 "720h"、"867240h"(99年)；默认 24h；上限受 provisioner maxTLSCertDuration 约束
+	ProjectID          int64    `json:"projectId"`
+	EscrowKey          *bool    `json:"escrowKey"` // 默认 true（vault 启用时）；false = 仅下发一次不入库
+	Purpose            string   `json:"purpose"`   // server / client / both(默认)：服务端 / 客户端 / 通用 EKU
+	NotBefore          string   `json:"notBefore"` // 可选 RFC3339 生效时间（允许过去）；缺省 = 现在
 }
 
 func (s *Server) handleSignCert(w http.ResponseWriter, r *http.Request) {
@@ -275,6 +286,25 @@ func (s *Server) handleSignCert(w http.ResponseWriter, r *http.Request) {
 		}
 		duration = d
 	}
+	switch req.Purpose {
+	case "", "server", "client", "both":
+	default:
+		writeErr(w, http.StatusBadRequest, "purpose 非法（server / client / both）")
+		return
+	}
+	var notBefore time.Time
+	if req.NotBefore != "" {
+		nb, err := time.Parse(time.RFC3339, req.NotBefore)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "notBefore 非法（需 RFC3339，如 2026-01-01T00:00:00Z）")
+			return
+		}
+		if !nb.Add(duration).After(time.Now()) {
+			writeErr(w, http.StatusBadRequest, "notBefore + 有效期已整体过期，请调整生效时间或有效期")
+			return
+		}
+		notBefore = nb
+	}
 	project := s.defaultProject
 	if req.ProjectID > 0 {
 		p, err := s.store.ProjectByID(req.ProjectID)
@@ -286,9 +316,13 @@ func (s *Server) handleSignCert(w http.ResponseWriter, r *http.Request) {
 	}
 
 	result, err := s.ca.Sign(caclient.SignRequest{
-		CommonName: req.CommonName,
-		SANs:       req.SANs,
-		Duration:   duration,
+		CommonName:         req.CommonName,
+		Organization:       strings.TrimSpace(req.Organization),
+		OrganizationalUnit: strings.TrimSpace(req.OrganizationalUnit),
+		SANs:               req.SANs,
+		Duration:           duration,
+		Purpose:            req.Purpose,
+		NotBefore:          notBefore,
 	})
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())
@@ -322,6 +356,14 @@ func (s *Server) handleSignCert(w http.ResponseWriter, r *http.Request) {
 			_ = s.store.SetCertAnchor(rec.ID, vr.AnchorID)
 		}
 	}
+	// 本 CA 根自动关联到目标项目（幂等；失败不阻断签发）
+	if rootPEM, err := s.ca.Roots(); err == nil {
+		if cs, err := parseCertPEMs(string(rootPEM)); err == nil && len(cs) > 0 {
+			if err := s.store.LinkProjectRoot(project.ID, caclient.Fingerprint(cs[0].Raw)); err != nil {
+				log.Printf("自动关联本 CA 根到项目失败（%s）: %v", project.Name, err)
+			}
+		}
+	}
 	// 模式 B：默认加密托管私钥（AES-256-GCM，主密钥独立文件）；escrowKey=false 退回模式 A
 	escrow := s.vault != nil && (req.EscrowKey == nil || *req.EscrowKey)
 	warning := "私钥仅下发这一次，请立即保存；服务端不保存私钥。"
@@ -336,6 +378,7 @@ func (s *Server) handleSignCert(w http.ResponseWriter, r *http.Request) {
 			warning = "私钥已加密托管，可随时在台账行下载；本次响应仍请妥善保存。"
 		}
 	}
+	fillSubjectParts(rec)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"certificate": rec,
 		"privateKey":  string(result.PrivateKey),
@@ -354,6 +397,31 @@ func collectSANs(cert *x509.Certificate) []string {
 		sans = append(sans, u.String())
 	}
 	return sans
+}
+
+// fillSubjectParts 从证书 PEM 解析 Subject 的 O/OU（展示用，不落库；
+// 旧记录无 subject 列时一并补齐）。台账列表/详情/签发/导入响应均经此补充。
+func fillSubjectParts(rec *store.Certificate) {
+	if rec == nil || (len(rec.Organization) > 0 || len(rec.OrganizationalUnit) > 0) {
+		return
+	}
+	certs, err := parseCertPEMs(rec.CertPEM)
+	if err != nil || len(certs) == 0 {
+		return
+	}
+	cert := certs[0]
+	rec.Organization = cert.Subject.Organization
+	rec.OrganizationalUnit = cert.Subject.OrganizationalUnit
+	if rec.Subject == "" {
+		rec.Subject = cert.Subject.String()
+	}
+	if rec.KeyAlgorithm == "" {
+		rec.KeyAlgorithm = keyAlgorithm(cert)
+	}
+	if rec.Issuer == "" {
+		rec.Issuer = cert.Issuer.String()
+		rec.IsCA = cert.IsCA
+	}
 }
 
 // keyAlgorithm 返回可读的公钥算法描述，如 RSA-2048 / ECDSA-P256 / Ed25519。
@@ -383,8 +451,10 @@ type importRequest struct {
 }
 
 type importResult struct {
-	Imported []store.Certificate `json:"imported"`
-	Skipped  []map[string]string `json:"skipped"` // {commonName, serial, reason}
+	Imported     []store.Certificate `json:"imported"`
+	Skipped      []map[string]string `json:"skipped"`                // {commonName, serial, reason}
+	AnchorsAdded []string            `json:"anchorsAdded,omitempty"` // 本次自动登记的信任锚名称
+	RootsLinked  []string            `json:"rootsLinked,omitempty"`  // 本次自动关联到项目的信任根名称
 }
 
 // handleImportCert 导入外部证书进台账（路线 C：仅纳管，不换发）。
@@ -417,7 +487,60 @@ func (s *Server) handleImportCert(w http.ResponseWriter, r *http.Request) {
 	}
 	chainCerts, _ := parseCertPEMs(req.ChainPEM) // 链可选，解析失败不阻断
 
+	// 自动信任根：证书 + 链中出现的自签根 CA 自动登记为信任锚（按指纹去重），
+	// 并把命中的根（含本 CA 根）关联到目标项目。失败不阻断导入。
 	res := importResult{Imported: []store.Certificate{}, Skipped: []map[string]string{}}
+	rootFPs := map[string]string{} // fingerprint → 展示名（去重，保持发现顺序用 slice）
+	var rootOrder []string
+	noteRoot := func(c *x509.Certificate) {
+		fp := caclient.Fingerprint(c.Raw)
+		if _, ok := rootFPs[fp]; ok {
+			return
+		}
+		name := c.Subject.CommonName
+		if name == "" {
+			name = "(无 CN)"
+		}
+		if c.CheckSignatureFrom(c) == nil && c.IsCA {
+			// 自签根：不是本 CA 根则自动登记为信任锚
+			isOwn := false
+			if rootPEM, err := s.ca.Roots(); err == nil {
+				if cs, err := parseCertPEMs(string(rootPEM)); err == nil {
+					for _, rc := range cs {
+						if caclient.Fingerprint(rc.Raw) == fp {
+							isOwn = true
+							break
+						}
+					}
+				}
+			}
+			if !isOwn {
+				if _, err := s.store.TrustAnchorByFingerprint(fp); err != nil {
+					a := &store.TrustAnchor{
+						Name:        name,
+						Subject:     c.Subject.String(),
+						Fingerprint: fp,
+						NotBefore:   c.NotBefore,
+						NotAfter:    c.NotAfter,
+						CertPEM:     string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.Raw})),
+					}
+					if err := s.store.AddTrustAnchor(a); err == nil {
+						res.AnchorsAdded = append(res.AnchorsAdded, name)
+					} else {
+						log.Printf("导入自动登记信任锚失败（%s）: %v", name, err)
+					}
+				}
+			}
+			rootFPs[fp] = name
+			rootOrder = append(rootOrder, fp)
+		}
+	}
+	for _, c := range certs {
+		noteRoot(c)
+	}
+	for _, c := range chainCerts {
+		noteRoot(c)
+	}
 	for _, cert := range certs {
 		serial := cert.SerialNumber.String()
 		cn := cert.Subject.CommonName
@@ -461,7 +584,21 @@ func (s *Server) handleImportCert(w http.ResponseWriter, r *http.Request) {
 				_ = s.store.SetCertAnchor(rec.ID, vr.AnchorID)
 			}
 		}
+		fillSubjectParts(rec)
 		res.Imported = append(res.Imported, *rec)
+	}
+	// 把本次发现的根关联到目标项目（幂等），并重校验存量证书锚标记
+	if len(rootOrder) > 0 {
+		if len(res.AnchorsAdded) > 0 {
+			s.reverifyAll()
+		}
+		for _, fp := range rootOrder {
+			if err := s.store.LinkProjectRoot(project.ID, fp); err == nil {
+				res.RootsLinked = append(res.RootsLinked, rootFPs[fp])
+			} else {
+				log.Printf("导入自动关联信任根到项目失败（%s）: %v", rootFPs[fp], err)
+			}
+		}
 	}
 	if len(res.Imported) == 0 {
 		writeJSON(w, http.StatusConflict, res)
@@ -560,16 +697,8 @@ func (s *Server) handleGetCert(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "证书不存在")
 		return
 	}
-	// 旧记录（新字段上线前落库）从 PEM 现解析补齐展示字段，不落库
-	if rec.Subject == "" || rec.KeyAlgorithm == "" || rec.Issuer == "" {
-		if certs, err := parseCertPEMs(rec.CertPEM); err == nil && len(certs) > 0 {
-			cert := certs[0]
-			rec.Subject = cert.Subject.String()
-			rec.KeyAlgorithm = keyAlgorithm(cert)
-			rec.Issuer = cert.Issuer.String()
-			rec.IsCA = cert.IsCA
-		}
-	}
+	// 旧记录从 PEM 现解析补齐展示字段（subject/算法/O/OU），不落库
+	fillSubjectParts(rec)
 	writeJSON(w, http.StatusOK, rec)
 }
 
@@ -651,6 +780,7 @@ func (s *Server) handleRenew(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	updated, _ := s.store.CertificateByID(rec.ID)
+	fillSubjectParts(updated)
 	writeJSON(w, http.StatusOK, map[string]any{"certificate": updated})
 }
 
@@ -692,6 +822,7 @@ func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	updated, _ := s.store.CertificateByID(rec.ID)
+	fillSubjectParts(updated)
 	writeJSON(w, http.StatusOK, updated)
 }
 

@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -58,6 +59,164 @@ func (s *Server) handleRootsInfo(w http.ResponseWriter, r *http.Request) {
 		out = append(out, describeCert(c))
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// ---- 项目 ↔ 信任根关联 ----
+// 关联把信任根列表中已有的根（本 CA 根或登记锚）插入项目台账：
+// 项目根行只读展示（不复制 PEM），删锚/解除关联即移除。
+
+// projectRootRow 是 GET /api/projects/{id}/roots 的一行：指纹 + 解析出的根证书信息。
+type projectRootRow struct {
+	Fingerprint        string    `json:"fingerprint"`
+	Name               string    `json:"name"`
+	Source             string    `json:"source"` // ca | anchor
+	AnchorID           int64     `json:"anchorId"`
+	Subject            string    `json:"subject"`
+	CommonName         string    `json:"commonName"`
+	Issuer             string    `json:"issuer"`
+	Serial             string    `json:"serial"`
+	Organization       []string  `json:"organization"`
+	OrganizationalUnit []string  `json:"organizationalUnit"`
+	SANs               []string  `json:"sans"`
+	IsCA               bool      `json:"isCA"`
+	SelfSigned         bool      `json:"selfSigned"`
+	KeyAlgorithm       string    `json:"keyAlgorithm"`
+	CertPEM            string    `json:"certPem"`
+	NotBefore          time.Time `json:"notBefore"`
+	NotAfter           time.Time `json:"notAfter"`
+	CreatedAt          time.Time `json:"createdAt"` // 关联时间
+	Missing            bool      `json:"missing"`   // 锚已删除，仅剩孤儿关联
+}
+
+// resolveRootCert 按指纹在信任根列表（本 CA 根 + 登记锚）中查找证书。
+// 未找到返回 nil（不报错），由调用方决定 404 或标记 missing。
+func (s *Server) resolveRootCert(fp string) (*x509.Certificate, string, int64, error) {
+	if rootPEM, err := s.ca.Roots(); err == nil {
+		if cs, err := parseCertPEMs(string(rootPEM)); err == nil {
+			for _, c := range cs {
+				if caclient.Fingerprint(c.Raw) == fp {
+					return c, "ca", 0, nil
+				}
+			}
+		}
+	}
+	as, err := s.store.ListTrustAnchors()
+	if err != nil {
+		return nil, "", 0, err
+	}
+	for _, a := range as {
+		if a.Fingerprint == fp {
+			cs, err := parseCertPEMs(a.CertPEM)
+			if err != nil || len(cs) == 0 {
+				return nil, "", 0, fmt.Errorf("信任锚解析失败: %s", a.Name)
+			}
+			return cs[0], "anchor", a.ID, nil
+		}
+	}
+	return nil, "", 0, nil
+}
+
+func (s *Server) handleListProjectRoots(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, http.StatusBadRequest, "id 非法")
+		return
+	}
+	if _, err := s.store.ProjectByID(id); err != nil {
+		writeErr(w, http.StatusNotFound, "项目不存在")
+		return
+	}
+	links, err := s.store.ListProjectRoots(id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	out := make([]projectRootRow, 0, len(links))
+	for _, l := range links {
+		row := projectRootRow{Fingerprint: l.Fingerprint, CreatedAt: l.CreatedAt}
+		cert, source, anchorID, err := s.resolveRootCert(l.Fingerprint)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if cert == nil {
+			row.Missing = true // 锚已被删除：前端提示可解除关联
+		} else {
+			info := describeCert(cert)
+			row.Name, row.Source, row.AnchorID = info.CommonName, source, anchorID
+			row.Subject, row.CommonName = info.Subject, info.CommonName
+			row.KeyAlgorithm, row.CertPEM = info.KeyAlgorithm, info.CertPEM
+			row.NotBefore, row.NotAfter = info.NotBefore, info.NotAfter
+			// 与证书详情对齐的补充字段（解析自根证书本身，不落库）
+			row.Issuer = cert.Issuer.String()
+			row.Serial = cert.SerialNumber.String()
+			row.Organization = cert.Subject.Organization
+			row.OrganizationalUnit = cert.Subject.OrganizationalUnit
+			row.SANs = collectSANs(cert)
+			row.IsCA, row.SelfSigned = info.IsCA, info.SelfSigned
+		}
+		out = append(out, row)
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+type linkRootRequest struct {
+	Fingerprint string `json:"fingerprint"`
+}
+
+// handleLinkProjectRoot 把信任根列表中已有的根关联到项目（幂等）。
+func (s *Server) handleLinkProjectRoot(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, http.StatusBadRequest, "id 非法")
+		return
+	}
+	if _, err := s.store.ProjectByID(id); err != nil {
+		writeErr(w, http.StatusNotFound, "项目不存在")
+		return
+	}
+	var req linkRootRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体不是合法 JSON")
+		return
+	}
+	req.Fingerprint = strings.TrimSpace(strings.ToLower(req.Fingerprint))
+	if req.Fingerprint == "" {
+		writeErr(w, http.StatusBadRequest, "fingerprint 不能为空")
+		return
+	}
+	cert, _, _, err := s.resolveRootCert(req.Fingerprint)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if cert == nil {
+		writeErr(w, http.StatusNotFound, "信任根列表中未找到该指纹对应的根证书")
+		return
+	}
+	if err := s.store.LinkProjectRoot(id, req.Fingerprint); err != nil {
+		writeErr(w, http.StatusInternalServerError, "关联落库失败: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleUnlinkProjectRoot(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, http.StatusBadRequest, "id 非法")
+		return
+	}
+	fp := r.PathValue("fp")
+	if fp == "" {
+		writeErr(w, http.StatusBadRequest, "fingerprint 不能为空")
+		return
+	}
+	if err := s.store.UnlinkProjectRoot(id, fp); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 // ---- 信任锚 CRUD ----

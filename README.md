@@ -1,7 +1,9 @@
 # CertQuay 🛳️🔐
 
 > � 文档：[部署手册](docs/deployment.md) · [使用手册](docs/user-guide.md) ·
-> [设计方案](docs/design.md)（选型对比、API 清单、密钥策略、信任根、路线图）
+> [设计方案](docs/design.md)（选型对比、API 清单、密钥策略、信任根、路线图） ·
+> [openssl 迁移对照](docs/openssl-migration.md)（gen-cert.sh / *-san.conf 逐项映射） ·
+> [导出与 mTLS 配置指导](docs/cert-export-mtls.md)（证书/链/根的区别与两端配置）
 
 证书码头 —— 基于 [step-ca](https://github.com/smallstep/certificates) 的多项目 mTLS 证书管理台。
 
@@ -30,6 +32,10 @@ docker exec certquay-step-ca-1 step ca provisioner update certquay \
 docker exec certquay-step-ca-1 rm /tmp/pw.txt
 docker kill --signal=HUP certquay-step-ca-1   # 热加载新 claims
 
+# 1.6 应用用途模板（签发区分服务端/客户端 EKU 必需；幂等，只需一次，
+#     同样持久化在 step-data 卷，重建 CA 卷后需重新执行）
+./deploy/apply-ca-template.sh
+
 # 2. 启动适配层（默认连接 https://localhost:9000）
 #    首次运行需设置 root 指纹（见 step-ca 容器日志 "Root fingerprint"），
 #    引导成功后自动缓存 server/data/root_ca.pem，之后可省略
@@ -55,7 +61,8 @@ cd web && npm install && npm run dev
 
 1. **签发**：左侧表单填 Common Name 与 SANs（支持 DNS / IP / email），选有效期
    （1/8/24 小时、7 天、3 个月、1 年、10 年、最长 99 年；需先执行快速开始 1.5
-   提高 provisioner 上限，否则 CA 仍按默认 24h 封顶），点击「🔏 签发」。
+   提高 provisioner 上限，否则 CA 仍按默认 24h 封顶）与用途（通用/服务端/客户端，
+   需先执行 1.6 应用模板），可选生效时间（支持回溯过去），点击「🔏 签发」。
    默认勾选「🔐 加密托管私钥」，可取消勾选回到“私钥仅下发一次”模式
 2. **私钥保管**：托管时私钥用主密钥 **AES-256-GCM 加密后入库**（台账行带 🔐私钥 标记），
    可随时点行内「私钥」下载、「删钥」移除托管；未托管时签发面板的
@@ -79,21 +86,27 @@ cd web && npm install && npm run dev
    仅纳管台账（列表/到期提醒/下载），带「外部」标记；
    非本 CA 签发，**不能续期/吊销**，需换发时走签发流程
 9. **证书详情**：点击台账中的证书行可展开详情面板 —— 完整 Subject / 签发方 DN、
-   序列号、SHA256 指纹、公钥算法（RSA-2048 / ECDSA-P-256 等）、生效/到期/吊销时间、
-   SANs，并支持查看 / 复制 PEM、下载证书与链
+   组织 O / 部门 OU（有则显示）、序列号、SHA256 指纹、公钥算法（RSA-2048 / ECDSA-P-256 等）、
+   用途（EKU）、生效/到期/吊销时间、SANs，并支持查看 / 复制 PEM、下载证书与链；
+   青色信任根行展开的详情字段与证书行对齐（另含「关联时间」）
 10. **中英文切换**：页面右上角「EN / 中文」按钮即时切换界面语言（含确认弹窗、
     后端错误提示的英文映射）；首次打开按浏览器语言自动选择，之后记住上次选择
     （localStorage），刷新不丢失
 11. **分项目管理**：台账右上角「🗂️ 项目」打开管理面板，可新建 / 重命名 / 删除项目
     （默认项目 `default` 不可删；删除前需先移走或取消纳管其下证书）。签发 / 导入时
     可选「归属项目」。多项目时台账**按项目分组显示**：每组一个金色标题行（项目名 +
-    证书数 + ➖/➕ 折叠展开图标），点击可折叠 / 展开；组内证书行带左侧金色色条、缩进和
-    `└` 前缀，直观归属上方项目；行内「移动」按钮弹出下拉直接选目标项目改属。
-    用项目下拉筛选到单个项目时恢复平铺列表。项目仅是**台账分组**，目前所有项目
+    证书数 + 信任根数 + ➖/➕ 折叠展开图标），点击可折叠 / 展开；组内先列**青色信任根行**
+    （⚓ 根名链接点击跳转 🛡️ 面板对应卡片，只读引用，展开详情与证书行字段对齐，
+    可下载 PEM / 解除关联），再列证书行，均带左色条、缩进和 `└` 前缀
+    （根行青色、证书行金色），直观归属上方项目；与已关联信任根同项目同指纹的
+    证书**自动去重**不再重复显示（DB 记录保留，🛡️ 面板仍可管理）；
+    行内「移动」按钮弹出下拉直接选目标项目改属。
+    用项目下拉筛选到单个项目时恢复平铺列表（该项目根行仍在顶部）。项目仅是**台账分组**，目前所有项目
     共用同一个 CA provisioner 签发
 12. **图标化按钮**：台账状态列与筛选按钮用图标显示 —— ✅ 有效、⛔ 已吊销、
     ⏰ 已过期，刷新为 🔄；鼠标悬停可看文字说明，中英文界面通用
-13. **信任根与信任锚**：顶栏 🛡️ 打开信任根面板 —— 查看本 CA 根/中间证书
+13. **信任根与信任锚**：左侧栏「🛡️ 信任根」卡片（与签发/导入同款可折叠，
+    顶栏 🛡️ 按钮也可开合）—— 查看本 CA 根/中间证书
     （指纹、有效期、PEM 查看/复制/下载）；登记外部根 CA 为**信任锚**
     （仅收单张自签 CA 证书，指纹去重），登记/删除后自动重校验全部台账，
     命中证书行显示 `⚓锚名`；详情面板可手动「🛡️ 校验链」。
@@ -120,17 +133,19 @@ cd web && npm install && npm run dev
 | `/api/health` | GET | server + CA 健康状态 |
 | `/api/roots` | GET | 信任根 PEM 下载（本 CA 根 + 中间证书；分发给客户端建立信任） |
 | `/api/roots/info` | GET | 信任根面板：本 CA 根/中间证书摘要（DN、有效期、指纹、自签/中间标记）+ 已登记信任锚 |
-| `/api/anchors` | GET/POST | 信任锚列表 / 登记外部根（body `{name?, pem}`；仅收自签 CA 证书，SHA256 去重；登记后自动重校验全部台账证书） |
+| `/api/anchors` | GET/POST | 信任锚列表 / 登记外部根（body `{name?, certPem}`；仅收自签 CA 证书，SHA256 去重；登记后自动重校验全部台账证书） |
 | `/api/anchors/{id}` | DELETE | 删除信任锚；自动重校验（命中的证书失去 ⚓ 标记） |
 | `/api/certificates/{id}/verify` | POST | 签名链校验：沿链到本 CA 根或登记信任锚，结果写回台账（anchorId/anchorName） |
 | `/api/projects` | GET | 项目列表 |
 | `/api/projects` | POST | 新建项目，body `{name, description?}`；重名 409 |
 | `/api/projects/{id}` | PUT | 重命名 / 改描述，body `{name, description?}` |
-| `/api/projects/{id}` | DELETE | 删除项目；默认项目或名下还有证书时 409 |
+| `/api/projects/{id}` | DELETE | 删除项目；默认项目或名下还有证书时 409；一并清除根关联 |
+| `/api/projects/{id}/roots` | GET/POST | 项目关联的信任根列表（含 issuer/serial/O/OU/SANs/isCA/selfSigned，供根行详情与证书详情对齐）/ 插入根（body `{fingerprint}`，限本 CA 根或已登记锚，幂等）；台账分组内青色根行 + 🛡️ 面板根卡片项目标签展示 |
+| `/api/projects/{id}/roots/{fp}` | DELETE | 解除项目与根的关联（不删锚、不影响证书校验） |
 | `/api/certificates/{id}/project` | PUT | 移动证书到其他项目，body `{projectId}` |
 | `/api/certificates?status=&projectId=` | GET | 台账列表（status: active/revoked/expired；projectId 按项目筛选） |
-| `/api/certificates` | POST | 签发，body `{commonName, sans[], duration, projectId?, escrowKey?}`；`escrowKey` 缺省 true（保管启用时加密入库）；响应仍含私钥 PEM |
-| `/api/certificates/import` | POST | 导入外部证书（仅纳管），body `{certPem, chainPem?, projectId?}`；支持 PEM 多张拼接、裸 DER、PKCS#7（PEM/BER），文件可 base64 上传；私钥块剔除；重复序列号跳过；全部重复返回 409 + skipped 详情 |
+| `/api/certificates` | POST | 签发，body `{commonName, sans[], duration, projectId?, escrowKey?, purpose?, notBefore?, organization?, organizationalUnit?}`；`purpose`: server/client/both（默认）；`organization`/`organizationalUnit`: Subject O/OU（三者均需 CA 已应用 deploy/apply-ca-template.sh）；`notBefore`: RFC3339 生效时间（可回溯过去）；`escrowKey` 缺省 true（保管启用时加密入库）；响应仍含私钥 PEM |
+| `/api/certificates/import` | POST | 导入外部证书（仅纳管），body `{certPem, chainPem?, projectId?}`；支持 PEM 多张拼接、裸 DER、PKCS#7（PEM/BER），文件可 base64 上传；私钥块剔除；重复序列号跳过；全部重复返回 409 + skipped 详情；内容中的自签根 CA 自动登记为信任锚并关联到归属项目（响应 `anchorsAdded` / `rootsLinked`） |
 | `/api/certificates/{id}` | GET | 证书详情（含 subject/issuer DN、keyAlgorithm；旧记录自动从 PEM 补齐） |
 | `/api/certificates/{id}` | DELETE | 取消纳管：仅删台账记录，不影响 CA 与已下发证书；本 CA 签发的**有效**证书须先吊销（否则 409） |
 | `/api/certificates/{id}/download?type=cert\|chain` | GET | 下载证书 / 证书链 PEM |
@@ -157,9 +172,12 @@ curl -X POST http://localhost:8080/api/certificates \
 ```
 CertQuay/
 ├── docker-compose.yml        # step-ca + server 编排（server 镜像待 M3）
+├── deploy/                   # apply-ca-template.sh 用途模板注入 + leaf-template.json
 ├── secrets/                  # CA / provisioner 密码 + 私钥保管主密钥（0600，不入 git）
 ├── docs/                     # deployment.md 部署手册 / user-guide.md 使用手册 /
-│                             #   design.md 设计方案 / trust-roots-plan.md 信任根方案
+│                             #   design.md 设计方案 / trust-roots-plan.md 信任根方案 /
+│                             #   openssl-migration.md openssl 脚本迁移对照 /
+│                             #   cert-export-mtls.md 导出与 mTLS 配置指导
 ├── server/                   # Go 适配层
 │   ├── main.go               # 配置加载、root 引导、路由装配
 │   └── internal/
@@ -169,8 +187,10 @@ CertQuay/
 │       └── api/              # /api/* HTTP handlers
 └── web/                      # React + Vite 前端（TS）
     └── src/
-        ├── App.tsx           # 页面：签发表单 / 台账 / 提醒
+        ├── App.tsx           # 页面：🛡️信任根 / 签发 / 导入 / 📒台账（分组+根行）/ 提醒
         ├── api.ts            # API 类型与客户端
+        ├── i18n.ts           # 轻量中英文 i18n（中文原文即 key）
+        ├── opensslConf.ts    # san.conf 解析（签发表单一键导入）
         └── app.css           # 深色主题样式
 ```
 
@@ -224,8 +244,9 @@ step-ca (:9000)
 - [ ] 登录鉴权与项目权限
 - [x] 私钥加密保管（模式 B：AES-256-GCM + 主密钥文件，签发默认托管可取消，支持上传/下载/删钥）
 - [x] Web UI 中英文切换（无依赖轻量 i18n，浏览器语言自动检测 + localStorage 记忆）
-- [x] 信任根管理 A+B（🛡️ 面板：本 CA 根+中间展示；外部信任锚登记/删除 + 签名链校验 ⚓；C 多 CA 暂缓）
-- [x] 文档：部署手册 / 使用手册 / 设计文档（docs/）
+- [x] 信任根管理 A+B（🛡️ 侧栏卡片：本 CA 根+中间展示；外部信任锚登记/删除 + 签名链校验 ⚓；C 多 CA 暂缓）
+- [x] 项目↔信任根关联（台账青色根行，详情与证书行对齐、同指纹去重；插入/自动关联/解除）
+- [x] 文档：部署手册 / 使用手册 / 设计文档 / openssl 迁移对照 / 导出与 mTLS 指导（docs/）
 - [ ] 到期扫描与自动续期（当前：仅到期提醒查询；托管私钥已为自动续期铺路）
 - [ ] provisioner ↔ 项目映射管理（/admin API）
 - [ ] server Dockerfile（compose 的 server 服务需要，M3）

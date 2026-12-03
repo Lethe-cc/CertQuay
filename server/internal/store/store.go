@@ -36,26 +36,28 @@ type TrustAnchor struct {
 
 // Certificate 是台账中的证书记录。私钥不落盘（模式 A）。
 type Certificate struct {
-	ID           int64      `json:"id"`
-	ProjectID    int64      `json:"projectId"`
-	AnchorID     int64      `json:"anchorId"` // 链校验命中的信任锚（0=未命中/未登记）
-	Serial       string     `json:"serial"`
-	CommonName   string     `json:"commonName"`
-	SANs         []string   `json:"sans"`
-	NotBefore    time.Time  `json:"notBefore"`
-	NotAfter     time.Time  `json:"notAfter"`
-	Status       string     `json:"status"` // active | revoked | expired
-	Fingerprint  string     `json:"fingerprint"`
-	CertPEM      string     `json:"certPem"`
-	ChainPEM     string     `json:"chainPem"`
-	External     bool       `json:"external"` // 外部导入（非本 CA 签发）：仅台账纳管，不能续期/吊销
-	Issuer       string     `json:"issuer"`
-	IsCA         bool       `json:"isCA"`
-	Subject      string     `json:"subject"`      // 完整 Subject DN（详情展示用）
-	KeyAlgorithm string     `json:"keyAlgorithm"` // 如 RSA-2048 / ECDSA-P256
-	KeyEscrowed  bool       `json:"keyEscrowed"`  // 私钥已加密托管（模式 B）；密文不随 JSON 下发
-	CreatedAt    time.Time  `json:"createdAt"`
-	RevokedAt    *time.Time `json:"revokedAt,omitempty"`
+	ID                 int64      `json:"id"`
+	ProjectID          int64      `json:"projectId"`
+	AnchorID           int64      `json:"anchorId"` // 链校验命中的信任锚（0=未命中/未登记）
+	Serial             string     `json:"serial"`
+	CommonName         string     `json:"commonName"`
+	SANs               []string   `json:"sans"`
+	NotBefore          time.Time  `json:"notBefore"`
+	NotAfter           time.Time  `json:"notAfter"`
+	Status             string     `json:"status"` // active | revoked | expired
+	Fingerprint        string     `json:"fingerprint"`
+	CertPEM            string     `json:"certPem"`
+	ChainPEM           string     `json:"chainPem"`
+	External           bool       `json:"external"` // 外部导入（非本 CA 签发）：仅台账纳管，不能续期/吊销
+	Issuer             string     `json:"issuer"`
+	IsCA               bool       `json:"isCA"`
+	Subject            string     `json:"subject"`            // 完整 Subject DN（详情展示用）
+	Organization       []string   `json:"organization"`       // Subject O（从 PEM 解析，不落库）
+	OrganizationalUnit []string   `json:"organizationalUnit"` // Subject OU（从 PEM 解析，不落库）
+	KeyAlgorithm       string     `json:"keyAlgorithm"`       // 如 RSA-2048 / ECDSA-P256
+	KeyEscrowed        bool       `json:"keyEscrowed"`        // 私钥已加密托管（模式 B）；密文不随 JSON 下发
+	CreatedAt          time.Time  `json:"createdAt"`
+	RevokedAt          *time.Time `json:"revokedAt,omitempty"`
 }
 
 // certCols 是所有证书查询共用的列清单（与 scanCert 一一对应）。
@@ -98,6 +100,12 @@ CREATE TABLE IF NOT EXISTS trust_anchors (
 	not_after TIMESTAMP NOT NULL,
 	cert_pem TEXT NOT NULL,
 	created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS project_roots (
+	project_id INTEGER NOT NULL REFERENCES projects(id),
+	fingerprint TEXT NOT NULL,
+	created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	PRIMARY KEY (project_id, fingerprint)
 );
 CREATE TABLE IF NOT EXISTS certificates (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -227,6 +235,9 @@ func (s *Store) CountProjectCertificates(projectID int64) (int, error) {
 
 // DeleteProject 删除空项目（调用方保证已无证书且非默认项目）。
 func (s *Store) DeleteProject(id int64) error {
+	if _, err := s.db.Exec(`DELETE FROM project_roots WHERE project_id = ?`, id); err != nil {
+		return err
+	}
 	res, err := s.db.Exec(`DELETE FROM projects WHERE id = ?`, id)
 	if err != nil {
 		return err
@@ -421,6 +432,45 @@ FROM certificates WHERE status = 'active' AND not_after < ? ORDER BY not_after A
 	return out, rows.Err()
 }
 
+// ---- 项目 ↔ 信任根关联 ----
+// 关联只引用指纹（根证书本体在 trust_anchors 或本 CA roots），不复制 PEM。
+
+// LinkProjectRoot 关联信任根到项目（幂等，重复关联忽略）。
+func (s *Store) LinkProjectRoot(projectID int64, fingerprint string) error {
+	_, err := s.db.Exec(`INSERT OR IGNORE INTO project_roots(project_id, fingerprint) VALUES(?, ?)`, projectID, fingerprint)
+	return err
+}
+
+// UnlinkProjectRoot 解除关联。
+func (s *Store) UnlinkProjectRoot(projectID int64, fingerprint string) error {
+	_, err := s.db.Exec(`DELETE FROM project_roots WHERE project_id = ? AND fingerprint = ?`, projectID, fingerprint)
+	return err
+}
+
+// ProjectRoot 是项目关联的一条信任根（按关联时间序）。
+type ProjectRoot struct {
+	Fingerprint string    `json:"fingerprint"`
+	CreatedAt   time.Time `json:"createdAt"`
+}
+
+// ListProjectRoots 列出项目关联的全部信任根指纹（含关联时间）。
+func (s *Store) ListProjectRoots(projectID int64) ([]ProjectRoot, error) {
+	rows, err := s.db.Query(`SELECT fingerprint, created_at FROM project_roots WHERE project_id = ? ORDER BY created_at`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ProjectRoot
+	for rows.Next() {
+		var pr ProjectRoot
+		if err := rows.Scan(&pr.Fingerprint, &pr.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, pr)
+	}
+	return out, rows.Err()
+}
+
 // ---- 信任锚 ----
 
 const anchorCols = `id, name, subject, fingerprint, not_before, not_after, cert_pem, created_at`
@@ -472,9 +522,17 @@ func (s *Store) ListTrustAnchors() ([]TrustAnchor, error) {
 	return out, rows.Err()
 }
 
-// DeleteTrustAnchor 删除信任锚，并把引用它的证书 anchor_id 归零。
+// DeleteTrustAnchor 删除信任锚，并把引用它的证书 anchor_id 归零；
+// 同时清理指向该锚指纹的项目关联（避免孤儿引用）。
 func (s *Store) DeleteTrustAnchor(id int64) error {
+	a, err := s.TrustAnchorByID(id)
+	if err != nil {
+		return err
+	}
 	if _, err := s.db.Exec(`UPDATE certificates SET anchor_id = 0 WHERE anchor_id = ?`, id); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`DELETE FROM project_roots WHERE fingerprint = ?`, a.Fingerprint); err != nil {
 		return err
 	}
 	res, err := s.db.Exec(`DELETE FROM trust_anchors WHERE id = ?`, id)

@@ -16,6 +16,8 @@ export interface Certificate {
   issuer: string
   isCA: boolean
   subject: string
+  organization?: string[]
+  organizationalUnit?: string[]
   keyAlgorithm: string
   keyEscrowed: boolean
   createdAt: string
@@ -61,6 +63,29 @@ export interface TrustAnchor {
   createdAt: string
 }
 
+// 项目关联的信任根（只读引用信任根列表中的根，不复制 PEM）
+export interface ProjectRoot {
+  fingerprint: string
+  name: string
+  source: 'ca' | 'anchor' | ''
+  anchorId: number
+  subject: string
+  commonName: string
+  issuer?: string
+  serial?: string
+  organization?: string[]
+  organizationalUnit?: string[]
+  sans?: string[] | null
+  isCA?: boolean
+  selfSigned?: boolean
+  keyAlgorithm: string
+  certPem: string
+  notBefore: string
+  notAfter: string
+  createdAt: string // 关联时间
+  missing: boolean // 锚已删除，仅剩孤儿关联
+}
+
 // 链校验结论（仅签名链，不含有效期/吊销）
 export interface VerifyResult {
   trusted: boolean
@@ -74,6 +99,8 @@ export interface VerifyResult {
 export interface ImportResponse {
   imported: Certificate[]
   skipped: { commonName: string; serial: string; reason: string }[]
+  anchorsAdded?: string[] // 导入时自动登记的信任锚名称
+  rootsLinked?: string[] // 导入时自动关联到项目的信任根名称
 }
 
 export interface Health {
@@ -109,6 +136,15 @@ export const api = {
     }),
   deleteProject: (id: number) =>
     req<{ removed: boolean; id: number }>(`/api/projects/${id}`, { method: 'DELETE' }),
+  projectRoots: (id: number) => req<ProjectRoot[]>(`/api/projects/${id}/roots`),
+  linkProjectRoot: (id: number, fingerprint: string) =>
+    req<{ ok: boolean }>(`/api/projects/${id}/roots`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fingerprint }),
+    }),
+  unlinkProjectRoot: (id: number, fingerprint: string) =>
+    req<{ ok: boolean }>(`/api/projects/${id}/roots/${fingerprint}`, { method: 'DELETE' }),
   certificates: (status = '', projectId = 0) => {
     const qs = new URLSearchParams()
     if (status) qs.set('status', status)
@@ -124,7 +160,7 @@ export const api = {
     }),
   expiring: (days = 7) => req<Certificate[]>(`/api/expiring?days=${days}`),
   certificate: (id: number) => req<Certificate>(`/api/certificates/${id}`),
-  sign: (body: { commonName: string; sans: string[]; duration: string; escrowKey?: boolean; projectId?: number }) =>
+  sign: (body: { commonName: string; sans: string[]; duration: string; escrowKey?: boolean; projectId?: number; purpose?: string; notBefore?: string; organization?: string; organizationalUnit?: string }) =>
     req<SignResponse>('/api/certificates', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -200,4 +236,31 @@ export function saveText(filename: string, text: string) {
 
 export function daysLeft(notAfter: string): number {
   return Math.ceil((new Date(notAfter).getTime() - Date.now()) / 86400000)
+}
+
+// certPurpose 从证书 PEM 的 DER 中扫描 EKU OID，判断用途（仅展示用）。
+// serverAuth = 1.3.6.1.5.5.7.3.1，clientAuth = 1.3.6.1.5.5.7.3.2（OID 内容字节）。
+// 无 EKU 扩展（如 CA 证书）返回 ''。
+export function certPurpose(certPem: string): 'server' | 'client' | 'both' | '' {
+  const m = certPem.match(/-----BEGIN CERTIFICATE-----([\s\S]*?)-----END CERTIFICATE-----/)
+  if (!m) return ''
+  let der: Uint8Array
+  try {
+    der = Uint8Array.from(atob(m[1].replace(/\s+/g, '')), ch => ch.charCodeAt(0))
+  } catch {
+    return ''
+  }
+  const contains = (oid: number[]) => {
+    outer: for (let i = 0; i <= der.length - oid.length; i++) {
+      for (let j = 0; j < oid.length; j++) if (der[i + j] !== oid[j]) continue outer
+      return true
+    }
+    return false
+  }
+  const server = contains([0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01])
+  const client = contains([0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02])
+  if (server && client) return 'both'
+  if (server) return 'server'
+  if (client) return 'client'
+  return ''
 }
