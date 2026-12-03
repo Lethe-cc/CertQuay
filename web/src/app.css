@@ -238,7 +238,6 @@ tr.detail-row td { background: #0f172a80; padding: 14px 16px; }
 }
 
 /* 信任根卡片（侧栏，与签发/导入同款可折叠） */
-.roots-chip { color: #5eead4; border-color: #14b8a6; }
 .roots-download { margin: 0 0 4px; }
 .roots-download .roots-link { margin-left: 0; }
 .roots-sub { font-size: 13px; color: var(--muted); margin: 14px 0 6px; font-weight: 600; }

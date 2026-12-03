@@ -198,7 +198,6 @@ const en: Record<string, string> = {
   '未分组': 'Ungrouped',
   // 信任根面板 / 信任锚
   '信任根': 'Trust roots',
-  '查看本 CA 信任根 / 管理外部信任锚': 'View this CA’s trust roots / manage external trust anchors',
   '本 CA 根链': 'This CA’s root chain',
   '外部信任锚': 'External trust anchors',
   '加载中…': 'Loading…',

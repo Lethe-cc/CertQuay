@@ -195,7 +195,6 @@ export default function App() {
         <div className="health">
           <span className={`dot ${health?.ca === 'ok' ? 'ok' : 'bad'}`} />
           CA {health?.ca ?? '…'} · server {health?.server ?? '…'}
-          <button className="chip roots-chip" onClick={toggleRoots} title={t('查看本 CA 信任根 / 管理外部信任锚')}>🛡️ {t('信任根')}</button>
           <button
             className="chip lang-toggle"
             onClick={() => setLang(l => (l === 'zh' ? 'en' : 'zh'))}

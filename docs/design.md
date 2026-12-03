@@ -264,7 +264,7 @@ services:
   （复用 TLS 信任池，10s 超时 / 1MB 上限，失败静默降级为仅根），拼接后
   `GET /api/roots` 下载与面板展示都是**根 + 中间**完整 bundle
 - 前端：RootsPanel 为**侧栏可折叠卡片**（与签发/导入同款 CollapsibleCard，
-  受控开合存 localStorage `roots` 键；顶栏 🛡️ chip 切换，台账根名跳转自动展开），
+  受控开合存 localStorage `roots` 键；点标题行开合，台账根名跳转自动展开），
   本 CA 根（根·自签）/ 中间 CA 卡片，
   查看 PEM / 复制指纹 / 下载 PEM；无新表、纯只读
 
