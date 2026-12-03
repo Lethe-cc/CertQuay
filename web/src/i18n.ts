@@ -147,8 +147,16 @@ const en: Record<string, string> = {
   '私钥': 'Key',
   '删除托管私钥（不可恢复）': 'Delete escrowed key (irreversible)',
   '删钥': 'Del key',
-  '上传并加密托管该证书的私钥': 'Upload and escrow this certificate’s key (encrypted)',
   '托管私钥': 'Escrow key',
+  '选择私钥文件上传托管（.key/.pem，校验与证书公钥匹配后加密入库）':
+    'Choose a key file to escrow (.key/.pem; verified against the cert public key, then encrypted)',
+  '粘贴': 'Paste',
+  '粘贴私钥 PEM 托管': 'Paste a private key PEM to escrow',
+  '私钥文件超过 64KB，请确认选择的是私钥': 'Key file exceeds 64KB — please confirm it is a private key',
+  '{name} 中未找到私钥 PEM 块（-----BEGIN ... PRIVATE KEY-----）':
+    'No private key PEM block (-----BEGIN ... PRIVATE KEY-----) found in {name}',
+  '不支持带口令的加密私钥，请先解密（如 openssl pkcs8 -in {name} -o tmp.key）':
+    'Password-encrypted keys are not supported; decrypt first (e.g. openssl pkcs8 -in {name} -o tmp.key)',
   '非本 CA 签发，仅台账纳管': 'Not issued by this CA; ledger tracking only',
   '仅纳管': 'Track only',
   '从台账移除记录（不影响证书文件本身）': 'Remove ledger record (certificate files unaffected)',

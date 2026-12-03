@@ -913,9 +913,24 @@ function CertRow({ cert: c, busy, run, projects, anchors, hideProjectTag = false
     const key = window.prompt(t('续期 {cn}：请粘贴该证书对应的私钥 PEM（mTLS 续期需要；也可先「托管私钥」免上传）', { cn: c.commonName }))
     if (key?.trim()) void run(() => api.renew(c.id, key.trim()))
   }
-  const uploadKey = () => {
+  const keyFileRef = useRef<HTMLInputElement>(null)
+  const uploadKeyPaste = () => {
     const key = window.prompt(t('托管 {cn} 的私钥：粘贴 PEM（将校验与证书公钥匹配，AES-256-GCM 加密后入库）', { cn: c.commonName }))
     if (key?.trim()) void run(() => api.uploadKey(c.id, key.trim()))
+  }
+  // 直接上传私钥文件：本地读取文本（≤64KB），预检 PEM 块/加密私钥，后端仍做匹配校验
+  const uploadKeyFile = async (f: File) => {
+    await run(async () => {
+      if (f.size > 64 * 1024) throw new Error(t('私钥文件超过 64KB，请确认选择的是私钥'))
+      const text = new TextDecoder().decode(await f.arrayBuffer())
+      if (!/-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(text)) {
+        throw new Error(t('{name} 中未找到私钥 PEM 块（-----BEGIN ... PRIVATE KEY-----）', { name: f.name }))
+      }
+      if (/-----BEGIN ENCRYPTED PRIVATE KEY-----/.test(text) || /Proc-Type:\s*4,ENCRYPTED/.test(text)) {
+        throw new Error(t('不支持带口令的加密私钥，请先解密（如 openssl pkcs8 -in {name} -o tmp.key）', { name: f.name }))
+      }
+      await api.uploadKey(c.id, text.trim())
+    })
   }
   const deleteKey = () => {
     if (window.confirm(t('删除 {cn} 的托管私钥？删除后无法再下载，也不可恢复（证书记录保留）。', { cn: c.commonName }))) {
@@ -985,7 +1000,12 @@ function CertRow({ cert: c, busy, run, projects, anchors, hideProjectTag = false
           </>
         ) : (
           c.status !== 'revoked' && (
-            <button disabled={busy} onClick={uploadKey} title={t('上传并加密托管该证书的私钥')}>{t('托管私钥')}</button>
+            <>
+              <button disabled={busy} onClick={() => keyFileRef.current?.click()} title={t('选择私钥文件上传托管（.key/.pem，校验与证书公钥匹配后加密入库）')}>{t('托管私钥')}</button>
+              <button disabled={busy} className="ghost" onClick={uploadKeyPaste} title={t('粘贴私钥 PEM 托管')}>{t('粘贴')}</button>
+              <input ref={keyFileRef} type="file" accept=".key,.pem,.txt" hidden
+                onChange={e => { const f = e.target.files?.[0]; if (f) void uploadKeyFile(f); e.target.value = '' }} />
+            </>
           )
         )}
         {c.external && <span className="hint" title={t('非本 CA 签发，仅台账纳管')}>{t('仅纳管')}</span>}
