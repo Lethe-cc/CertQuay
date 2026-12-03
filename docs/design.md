@@ -55,7 +55,8 @@ CertQuay 适配层 (Go, server/, :8080)
    ├─ SQLite 台账：项目、证书元数据、序列号、到期时间、状态
    │   （step-ca 无证书列表 API，台账必须自建）
    ├─ step-ca Go SDK：生成 OTT → Sign / Renew / Revoke
-   ├─ 密钥策略：生成密钥对+CSR → 签发 → 私钥仅下发一次（当前策略）
+   ├─ 密钥策略：生成密钥对+CSR → 签发 → 私钥 AES-256-GCM 加密托管（§6 模式 B）
+   ├─ 信任根：只读面板 + 外部信任锚登记 + 签名链校验（§7 A+B）
    └─ 定时任务（规划）：到期扫描、提醒、自动续期
    ▼  HTTPS + provisioner OTT / mTLS
 step-ca (官方镜像, :9000)
@@ -94,10 +95,10 @@ step-ca (官方镜像, :9000)
 | 接口 | 方法 | 用途 |
 |---|---|---|
 | `/health` | GET | 健康检查（前端状态页） |
-| `/roots` `/roots.pem` | GET | 根证书（分发给客户端建立信任） |
+| `/roots` `/roots.pem` | GET | **仅根证书**（⚠️ 不含中间；分发完整信任需自行拼接 `/intermediates.pem`，见 §7） |
 | `/intermediates` `.pem` | GET | 中间证书链 |
 | `/provisioners` | GET | provisioner 列表（可映射为项目列表） |
-| `/version` `/federation` | GET | 版本 / 联邦信任根 |
+| `/version` `/federation` | GET | 版本 / 联邦信任根（`/federation` 同样只返回根） |
 
 ### 4.3 ACME 与管理
 
@@ -111,7 +112,8 @@ step-ca (官方镜像, :9000)
 |---|---|
 | ❌ 证书列表 / 按序列号查询 API | 适配层台账落库（每次签发记录），按项目组织、搜索、打标签 |
 | ❌ 用户登录 / 项目权限 | 适配层业务鉴权；provisioner token 由适配层持有代签 |
-| ❌ 密钥集中保管 | 见 §6 密钥策略权衡 |
+| ❌ 密钥集中保管 | 见 §6 密钥策略权衡（✅ 模式 B 已实现） |
+| ❌ 在线新建信任根 / 多根管理 | 单实例只有一套根；查看/登记/校验见 §7 A+B（✅），多实例见 §7.4 C（暂缓） |
 
 ### 4.5 OTT 签发流程（JWK provisioner）
 
@@ -173,17 +175,95 @@ services:
 | Docker Hub 拉取超时（国内网络） | `/etc/docker/daemon.json` 配 `registry-mirrors`：`docker.m.daocloud.io`、`docker.1ms.run`、`dockerproxy.net`（实测可达；`dockerhub.icu` 已失效） |
 | Go 官方 proxy 不通 | `GOPROXY=https://goproxy.cn,direct`（goproxy.io、阿里云镜像亦可） |
 
-## 6. 密钥保管策略（待定权衡）
+## 6. 密钥保管策略（✅ 模式 B 已实现，2026-12-03）
 
 | 模式 | 流程 | 优点 | 缺点 |
 |---|---|---|---|
-| **A. 仅下发一次**（当前采用） | 后端生成密钥+CSR → 签发 → 私钥随响应下发一次，不落盘 | 后端不存私钥，泄露面小 | 无法重复下载；丢失需重签 |
-| B. 加密集中保管 | 私钥用主密钥加密后存台账 DB | 随时下载、集中管理方便 | 需主密钥管理（KMS/口令），泄露面大 |
+| A. 仅下发一次（可回退） | 后端生成密钥+CSR → 签发 → 私钥随响应下发一次，不落盘 | 后端不存私钥，泄露面小 | 无法重复下载；丢失需重签 |
+| **B. 加密集中保管（当前默认）** | 私钥用主密钥 AES-256-GCM 加密后存台账 DB（`key_escrow` 列，base64(nonce‖密文)） | 随时下载、免上传续期、为自动续期铺路 | 需主密钥管理，泄露面大 |
 | C. 客户端生成 CSR | 浏览器/客户端本地生成密钥，只上传 CSR | 私钥永不离开用户端，最安全 | 与"集中保存"需求冲突 |
 
-> 后续可做成项目级可配置策略；模式 B 需引入主密钥（环境变量/文件/KMS）。
+已落地的模式 B 实现（`server/internal/keyvault`）：
+- **主密钥**：base64 32 字节存 `secrets/vault_key.txt`（首次启动自动生成，0600）；
+  `CERTQUAY_VAULT_KEY_FILE` 可改路径，设为 `off` 禁用保管回到模式 A。
+  主密钥与 DB 分离存放，丢失则密文不可恢复，需离线备份
+- **签发默认托管**（`escrowKey` 缺省 true，可按请求/前端勾选取消）；响应仍下发私钥一次
+- **外部证书可补录托管**：`PUT /api/certificates/{id}/key` 上传私钥，先校验公钥与证书
+  匹配（RSA/ECDSA/Ed25519），再统一转 PKCS#8 加密；不支持带口令的加密私钥
+- **下载/删钥**：`GET/DELETE /api/certificates/{id}/key`；JSON 响应只暴露 `keyEscrowed`
+  布尔，密文绝不出库
+- **续期联动**：已托管证书 `POST /renew` 可省略 privateKey，服务端解密代提（不换钥），
+  为 M2 自动续期扫除障碍
+- 未做二次口令/项目级权限（内部工具，依赖部署边界）；M2 鉴权后建议对 /key 加项目权限；
+  后续可升级为项目级策略配置或 KMS 主密钥
 
-## 7. 实施路线
+## 7. 信任根管理（✅ A+B 已实现，2026-12-03；C 暂缓）
+
+> 需求起点：「能否新建/管理信任根？」结论：**管理可以做（查看/登记/校验），
+> 新建只能靠多实例**。step-ca 没有在线新建根的 API，一个实例只有一套根；
+> 删卷重初始化 = 换根（破坏性，不做 UI 按钮）。三方向分析见
+> [trust-roots-plan.md](trust-roots-plan.md)，已按决策实施 A+B。
+
+### 7.1 A — 信任根面板（只读）
+
+- `GET /api/roots/info`：解析 `caclient.Roots()` 返回的 PEM，逐张给出
+  `{subject, commonName, fingerprint, notBefore, notAfter, isCA, selfSigned, keyAlgorithm, certPem}`
+- **关键坑**：step-ca `/roots` 与 `/federation` **只返回根证书**，且 SDK `ca.Client`
+  没有 Intermediates() 方法 → `caclient.Roots()` 额外裸 HTTPS GET `/intermediates.pem`
+  （复用 TLS 信任池，10s 超时 / 1MB 上限，失败静默降级为仅根），拼接后
+  `GET /api/roots` 下载与面板展示都是**根 + 中间**完整 bundle
+- 前端：顶栏 🛡️ → RootsPanel，本 CA 根（根·自签）/ 中间 CA 卡片，
+  查看 PEM / 复制指纹 / 下载 PEM；无新表、纯只读
+
+### 7.2 B — 外部信任锚 + 签名链校验
+
+数据模型（自动迁移，旧库增列忽略 duplicate column）：
+
+```sql
+CREATE TABLE trust_anchors (
+  id, name, subject, fingerprint UNIQUE,
+  not_before, not_after, cert_pem, created_at
+);
+ALTER TABLE certificates ADD COLUMN anchor_id INTEGER NOT NULL DEFAULT 0;
+```
+
+- **登记**（`POST /api/anchors`）：仅收**单张自签 CA 证书**
+  （`IsCA && CheckSignatureFrom(self)==nil`），中间证书拒绝（提示登记其根）；
+  SHA256 指纹去重（重复 409）；名称可选，默认取 CN
+- **链校验** `matchTrust(leaf, chain)`（`server/internal/api/roots.go`）：
+  - 受信根集合 = 本 CA root（source=`ca`）+ 全部登记锚（source=`anchor`）
+  - 候选池 = 证书自带链 + 本 CA intermediate + **全部受信根本身**
+    （⚠️ step-ca 签发返回的链不含根，根必须入池否则最后一跳
+    intermediate→root 验签失败）
+  - 沿 `CheckSignatureFrom` 向上走 ≤10 跳（防环/防超长链），命中根指纹即可信；
+    叶子本身是受信根（导入了根证书）走捷径直接命中
+  - **只验签名衔接**，不验有效期/吊销（由台账状态列单独展示）
+- **触发时机**：签发/导入落库后自动校验；`POST /api/certificates/{id}/verify`
+  手动重验；**锚增删后 `reverifyAll()` 全台账重校验**（存量导入证书立即
+  反映最新信任结论，删除锚时命中证书改挂其他锚或归零，证书记录不删）
+- **边界（重要）**：信任锚只影响台账校验结论与 ⚓ 展示，**不参与签发、
+  不改变系统 TLS 信任**——对外分发的信任根始终只有本 CA（`GET /api/roots`）；
+  外部证书依旧不能续期/吊销
+- 前端：锚列表（命中数「N 张证书命中」）+ 登记表单（名称 + PEM 粘贴/文件）+
+  删除确认（提示命中数）；台账行 `⚓锚名` 标记（tooltip 说明）；
+  详情面板「信任锚」字段 + 🛡️ 校验链按钮与结论
+
+### 7.3 A+B 联调踩坑记录
+
+| 问题 | 原因与解决 |
+|---|---|
+| 信任根下载只有 1 张证书 | step-ca `/roots` 只返回根；SDK 无 Intermediates() → 裸 GET `/intermediates.pem` 拼接（§7.1） |
+| 本 CA 证书链校验失败（ECDSA verification failure） | 候选池缺受信根本身：step-ca 链不含根，最后一跳找不到签发方 → 根入池 |
+| 登记锚后存量证书「0 张命中」 | 校验只在导入时跑过 → 锚增删后 `reverifyAll()` 全量重校验 |
+| 删锚后展开详情仍显示旧 ⚓ / 旧校验结论 | 前端 detail/verify state 缓存 → CertRow `useEffect` 随刷新同步 detail；CertDetail `useEffect` 在 anchorId/status/notAfter 变化时清空 verify |
+
+### 7.4 C — 多 CA（每项目独立根，暂缓）
+
+camgr 包用 docker CLI 管理附加 step-ca 实例（容器 + 卷 + 端口 + TOFU 取根 +
+claims 对齐），项目绑定实例后签发/续期/吊销走对应 CA。设计与状态机见
+[trust-roots-plan.md §C](trust-roots-plan.md)；**未实施**，待决策后动工。
+
+## 8. 实施路线
 
 ### M1 — 最小可用原型（✅ 已完成，2026-12-02）
 - [x] 项目命名、README、docker-compose
@@ -222,40 +302,64 @@ server/
     │   ├ Renew()              #   X509KeyPair(chain, key) 作 mTLS transport
     │   └ Revoke()             #   OTT sub=十进制序列号，Passive:true
     ├── store/store.go         # SQLite（modernc.org/sqlite，WAL，单连接）：
-    │   │                      #   projects / certificates 两表；私钥不落盘
+    │   │                      #   projects / certificates / trust_anchors 三表（自动迁移）
     │   └ ExpiringSoon()       #   到期查询；列表时惰性刷新 expired 状态
-    └── api/api.go             # 9 个 /api 端点（Go 1.22 ServeMux 方法+路径参数）
+    ├── keyvault/              # 私钥保管：AES-256-GCM，主密钥文件（§6 模式 B）
+    └── api/                   # /api 端点（Go 1.22 ServeMux 方法+路径参数）
+        ├── api.go             #   健康/签发/导入/台账/续期/吊销/私钥/项目/到期
+        └── roots.go           #   信任根面板 + 信任锚 CRUD + matchTrust 链校验（§7）
 web/src/
-├── App.tsx                    # 签发表单 / 台账表格（筛选）/ 一次性私钥面板 / 到期横幅
+├── App.tsx                    # 签发表单 / 导入表单 / 台账表格（筛选/详情）/ 一次性私钥面板 / 到期横幅
 ├── api.ts                     # fetch 封装 + TS 类型 + Blob 下载
+├── i18n.ts                    # 轻量中英文 i18n：中文原文即 key，en 字典 + 后端消息映射；
+│                              #   localStorage 记忆 + 浏览器语言检测，React Context 注入 t()
 └── app.css                    # 深色主题
 ```
 
 设计决策记录：
 - **台账 status 惰性刷新**：查询时 `UPDATE ... WHERE not_after < now`，M1 不引入定时任务（M2 再做扫描）
-- **续期需上传私钥**：模式 A 下服务端无私钥，mTLS /renew 只能由持有者提供；与"自动续期"目标冲突，M2 需结合 §6 模式 B 或 rekey 方案
-- **duration 上限**：受 provisioner claims 约束（默认 24h），前端只提供 ≤24h 选项；更长有效期走 M2 /admin 调 claims
+- **续期与私钥**：~~模式 A 下服务端无私钥~~ → 已实现 §6 模式 B：托管证书免上传续期（服务端解密代提）；未托管的仍需上传私钥
+- **duration 上限**：受 provisioner claims 约束（step-ca 出厂默认 24h）。已通过
+  `step ca provisioner update certquay --x509-max-dur=867240h`（99 年）+ SIGHUP 热加载
+  把 maxTLSCertDuration 提到 867240h；前端提供 1h/8h/24h/7天/3月(2160h)/1年(8760h)/
+  10年(87600h)/99年(867240h) 选项。claims 持久化在 step-data 卷，重建 CA 需重跑
+  （README 快速开始 1.5）；API 仍接受任意 Go duration，超限由 CA 拒绝
 - **单写者 SQLite**：`SetMaxOpenConns(1)` + WAL + busy_timeout，避免锁竞争；M3 可选换 Postgres
+- **分项目管理（台账分组）**：projects 表 M1 已建（含 provisioner 字段），现补齐 CRUD
+  （`POST/PUT/DELETE /api/projects`）与证书移动（`PUT /api/certificates/{id}/project`）。
+  新建项目继承默认项目的 provisioner，即**项目目前只是台账分组**，签发授权仍共用
+  `certquay` provisioner；provisioner ↔ 项目映射（每项目独立 claims/密码）留待
+  `/admin` API 打通后实现。删除保护：default 不可删、名下有证书须先移动/取消纳管；
+  前端多项目时才显示项目标签 / 归属选择 / 移动按钮，单项目界面保持简洁。
+  台账展示：多项目且未按单项目筛选时**按项目分组**，组标题行（项目名 + 证书数）
+  可点击折叠/展开，组内行隐藏项目标签避免重复；移动改为行内下拉直选目标项目。
+  状态列用图标 ✅/⛔/⏰ 代替文字（悬停 title 保留说明），状态筛选 chip 同样图标化，
+  减少界面文字量
 
 ### M2 — 管理能力
-- [ ] 项目 CRUD（provisioner ↔ 项目映射，`/admin` API）
+- [x] 项目 CRUD（台账分组层面：新建/重命名/删除 + 证书移动 + 按项目筛选；
+  所有项目暂共用同一 provisioner）；[ ] provisioner ↔ 项目映射（`/admin` API）
 - [ ] 登录鉴权 + 项目级权限
-- [ ] 到期扫描、提醒、自动续期（`renew --daemon` 思路服务端化；需先解决模式 A 下服务端无私钥的问题，见 M1 设计决策）
-- [ ] 证书详情解析展示（SAN / EKU / 序列号 / 有效期）
+- [ ] 到期扫描、提醒、自动续期（`renew --daemon` 思路服务端化；模式 B 托管私钥已就绪，可直接解密代提）
+- [x] 证书详情解析展示（SAN / 指纹 / 算法 / Subject DN，行展开面板）
 - [x] 吊销操作（M1 已实现）+ [ ] CRL 展示
 - [x] 到期提醒查询（M1 `/api/expiring` + 前端横幅）
+- [x] 信任根管理 A+B（§7：只读面板 + 外部信任锚登记/删除 + 签名链校验 +
+  锚变更全台账重校验）；[ ] C 多 CA 每项目独立根（camgr，暂缓）
 - [ ] provisioner claims 管理（有效期上限等，当前默认 24h）
 
 ### M3 — 生产化
 - [ ] server Dockerfile + 前端静态文件打包进同镜像
-- [ ] 私钥保管策略可配置（§6）
+- [x] 私钥保管策略（§6 模式 B：默认托管可取消，`off` 回退模式 A）；[ ] 项目级策略配置 / KMS 主密钥
 - [ ] 台账换 Postgres（可选）、备份策略
 - [ ] 审计日志、操作记录
+- [x] 部署手册 / 使用手册（[deployment.md](deployment.md) / [user-guide.md](user-guide.md)）
 
-## 8. 安全注意事项
+## 9. 安全注意事项
 
 - CA 密钥卷（`step-data`）与 `secrets/` 目录权限最小化；`secrets/` 不入 git
 - provisioner 密码只在首次启动日志出现一次，已存 `secrets/provisioner_password.txt`
 - OTT 短有效期 + 唯一 `jti`，防重放；适配层不向前端暴露 provisioner 私钥
-- 私钥下载走一次性响应；生产环境全链路 HTTPS
+- 私钥默认 AES-256-GCM 加密托管（主密钥与 DB 分离，密文入库明文不落盘）；未托管的仅随签发响应下发一次；生产环境全链路 HTTPS，M2 鉴权后对 /key 接口加项目权限
+- 信任锚登记 ≠ 系统信任：只影响台账链校验结论，不进入 TLS 信任池、不参与签发（§7.2 边界）
 - step-ca `/admin` API 默认关闭，开启前先设计好 admin 权限模型

@@ -11,6 +11,7 @@ import (
 
 	"github.com/certquay/certquay/server/internal/api"
 	"github.com/certquay/certquay/server/internal/caclient"
+	"github.com/certquay/certquay/server/internal/keyvault"
 	"github.com/certquay/certquay/server/internal/store"
 )
 
@@ -29,9 +30,24 @@ func main() {
 	rootFingerprint := env("CERTQUAY_ROOT_FINGERPRINT", "")
 	rootFile := env("CERTQUAY_ROOT_FILE", filepath.Join(dataDir, "root_ca.pem"))
 	passwordFile := env("CERTQUAY_PROVISIONER_PASSWORD_FILE", "../secrets/provisioner_password.txt")
+	vaultKeyFile := env("CERTQUAY_VAULT_KEY_FILE", "../secrets/vault_key.txt")
 
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		log.Fatalf("创建数据目录失败: %v", err)
+	}
+
+	// 私钥保管主密钥（模式 B）：首次启动自动生成，请离线备份；
+	// 设 CERTQUAY_VAULT_KEY_FILE="off" 可关闭保管功能（退回模式 A）
+	var vault *keyvault.Vault
+	if vaultKeyFile != "off" {
+		v, err := keyvault.EnsureFile(vaultKeyFile)
+		if err != nil {
+			log.Fatalf("初始化私钥保管失败: %v", err)
+		}
+		vault = v
+		log.Printf("私钥保管已启用（主密钥: %s，AES-256-GCM；请离线备份，丢失则托管私钥无法解密）", vaultKeyFile)
+	} else {
+		log.Printf("私钥保管已关闭（CERTQUAY_VAULT_KEY_FILE=off，模式 A：私钥仅下发一次）")
 	}
 
 	// provisioner 密码
@@ -78,7 +94,7 @@ func main() {
 		log.Fatalf("初始化默认项目失败: %v", err)
 	}
 
-	srv := api.NewServer(st, client, project)
+	srv := api.NewServer(st, client, project, vault)
 	mux := http.NewServeMux()
 	srv.Routes(mux)
 

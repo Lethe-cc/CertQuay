@@ -12,7 +12,7 @@ import (
 // Store 是台账数据库。
 type Store struct{ db *sql.DB }
 
-// Project 对应一个业务项目（M1 阶段与 provisioner 一对一映射）。
+// Project 对应一个业务项目。
 type Project struct {
 	ID          int64     `json:"id"`
 	Name        string    `json:"name"`
@@ -21,22 +21,46 @@ type Project struct {
 	CreatedAt   time.Time `json:"createdAt"`
 }
 
-// Certificate 是台账中的证书记录。私钥不落盘（模式 A）。
-type Certificate struct {
+// TrustAnchor 是登记的外部信任根（自签 CA 证书，台账信任锚）。
+// 用于校验导入证书是否链到受信根；不参与本系统签发。
+type TrustAnchor struct {
 	ID          int64     `json:"id"`
-	ProjectID   int64     `json:"projectId"`
-	Serial      string    `json:"serial"`
-	CommonName  string    `json:"commonName"`
-	SANs        []string  `json:"sans"`
+	Name        string    `json:"name"`
+	Subject     string    `json:"subject"`
+	Fingerprint string    `json:"fingerprint"`
 	NotBefore   time.Time `json:"notBefore"`
 	NotAfter    time.Time `json:"notAfter"`
-	Status      string    `json:"status"` // active | revoked | expired
-	Fingerprint string    `json:"fingerprint"`
 	CertPEM     string    `json:"certPem"`
-	ChainPEM    string    `json:"chainPem"`
 	CreatedAt   time.Time `json:"createdAt"`
-	RevokedAt   *time.Time `json:"revokedAt,omitempty"`
 }
+
+// Certificate 是台账中的证书记录。私钥不落盘（模式 A）。
+type Certificate struct {
+	ID           int64      `json:"id"`
+	ProjectID    int64      `json:"projectId"`
+	AnchorID     int64      `json:"anchorId"` // 链校验命中的信任锚（0=未命中/未登记）
+	Serial       string     `json:"serial"`
+	CommonName   string     `json:"commonName"`
+	SANs         []string   `json:"sans"`
+	NotBefore    time.Time  `json:"notBefore"`
+	NotAfter     time.Time  `json:"notAfter"`
+	Status       string     `json:"status"` // active | revoked | expired
+	Fingerprint  string     `json:"fingerprint"`
+	CertPEM      string     `json:"certPem"`
+	ChainPEM     string     `json:"chainPem"`
+	External     bool       `json:"external"` // 外部导入（非本 CA 签发）：仅台账纳管，不能续期/吊销
+	Issuer       string     `json:"issuer"`
+	IsCA         bool       `json:"isCA"`
+	Subject      string     `json:"subject"`      // 完整 Subject DN（详情展示用）
+	KeyAlgorithm string     `json:"keyAlgorithm"` // 如 RSA-2048 / ECDSA-P256
+	KeyEscrowed  bool       `json:"keyEscrowed"`  // 私钥已加密托管（模式 B）；密文不随 JSON 下发
+	CreatedAt    time.Time  `json:"createdAt"`
+	RevokedAt    *time.Time `json:"revokedAt,omitempty"`
+}
+
+// certCols 是所有证书查询共用的列清单（与 scanCert 一一对应）。
+// key_escrow 只取“是否非空”布尔，密文绝不进列表/详情响应。
+const certCols = `id, project_id, anchor_id, serial, common_name, sans, not_before, not_after, status, fingerprint, cert_pem, chain_pem, external, issuer, is_ca, subject, key_algorithm, key_escrow != '', created_at, revoked_at`
 
 // Open 打开（或初始化）台账数据库。
 func Open(path string) (*Store, error) {
@@ -65,6 +89,16 @@ CREATE TABLE IF NOT EXISTS projects (
 	description TEXT NOT NULL DEFAULT '',
 	created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS trust_anchors (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	name TEXT NOT NULL,
+	subject TEXT NOT NULL,
+	fingerprint TEXT NOT NULL UNIQUE,
+	not_before TIMESTAMP NOT NULL,
+	not_after TIMESTAMP NOT NULL,
+	cert_pem TEXT NOT NULL,
+	created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 CREATE TABLE IF NOT EXISTS certificates (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	project_id INTEGER NOT NULL REFERENCES projects(id),
@@ -77,13 +111,36 @@ CREATE TABLE IF NOT EXISTS certificates (
 	fingerprint TEXT NOT NULL,
 	cert_pem TEXT NOT NULL,
 	chain_pem TEXT NOT NULL DEFAULT '',
+	external INTEGER NOT NULL DEFAULT 0,
+	issuer TEXT NOT NULL DEFAULT '',
+	is_ca INTEGER NOT NULL DEFAULT 0,
+	subject TEXT NOT NULL DEFAULT '',
+	key_algorithm TEXT NOT NULL DEFAULT '',
+	key_escrow TEXT NOT NULL DEFAULT '',
 	created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
 	revoked_at TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_certs_project ON certificates(project_id);
 CREATE INDEX IF NOT EXISTS idx_certs_not_after ON certificates(not_after);
 `)
-	return err
+	if err != nil {
+		return err
+	}
+	// 旧库升级：补齐外部证书纳管字段（列已存在时报 duplicate column，忽略）
+	for _, ddl := range []string{
+		`ALTER TABLE certificates ADD COLUMN external INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE certificates ADD COLUMN issuer TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE certificates ADD COLUMN is_ca INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE certificates ADD COLUMN subject TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE certificates ADD COLUMN key_algorithm TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE certificates ADD COLUMN key_escrow TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE certificates ADD COLUMN anchor_id INTEGER NOT NULL DEFAULT 0`,
+	} {
+		if _, err := s.db.Exec(ddl); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+			return err
+		}
+	}
+	return nil
 }
 
 // EnsureDefaultProject 保证存在默认项目（M1：单 provisioner 映射）。
@@ -138,13 +195,68 @@ func (s *Store) ListProjects() ([]Project, error) {
 	return out, rows.Err()
 }
 
-// AddCertificate 落库一条签发记录。
+// CreateProject 新建项目（名称唯一；provisioner 继承默认项目的映射，M1 共用一个）。
+func (s *Store) CreateProject(name, provisioner, description string) (*Project, error) {
+	res, err := s.db.Exec(`INSERT INTO projects(name, provisioner, description) VALUES(?, ?, ?)`,
+		name, provisioner, description)
+	if err != nil {
+		return nil, err
+	}
+	id, _ := res.LastInsertId()
+	return s.ProjectByID(id)
+}
+
+// UpdateProject 更新项目名称/描述。
+func (s *Store) UpdateProject(id int64, name, description string) error {
+	res, err := s.db.Exec(`UPDATE projects SET name = ?, description = ? WHERE id = ?`, name, description, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+// CountProjectCertificates 统计项目下的证书数（删除项目前检查）。
+func (s *Store) CountProjectCertificates(projectID int64) (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM certificates WHERE project_id = ?`, projectID).Scan(&n)
+	return n, err
+}
+
+// DeleteProject 删除空项目（调用方保证已无证书且非默认项目）。
+func (s *Store) DeleteProject(id int64) error {
+	res, err := s.db.Exec(`DELETE FROM projects WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+// MoveCertificate 把证书改属到另一个项目（调用方保证目标项目存在）。
+func (s *Store) MoveCertificate(id, projectID int64) error {
+	res, err := s.db.Exec(`UPDATE certificates SET project_id = ? WHERE id = ?`, projectID, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+// AddCertificate 落库一条签发/导入记录。
 func (s *Store) AddCertificate(c *Certificate) error {
 	res, err := s.db.Exec(`
-INSERT INTO certificates(project_id, serial, common_name, sans, not_before, not_after, status, fingerprint, cert_pem, chain_pem)
-VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		c.ProjectID, c.Serial, c.CommonName, strings.Join(c.SANs, ","),
-		c.NotBefore.UTC(), c.NotAfter.UTC(), c.Status, c.Fingerprint, c.CertPEM, c.ChainPEM)
+INSERT INTO certificates(project_id, anchor_id, serial, common_name, sans, not_before, not_after, status, fingerprint, cert_pem, chain_pem, external, issuer, is_ca, subject, key_algorithm)
+VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		c.ProjectID, c.AnchorID, c.Serial, c.CommonName, strings.Join(c.SANs, ","),
+		c.NotBefore.UTC(), c.NotAfter.UTC(), c.Status, c.Fingerprint, c.CertPEM, c.ChainPEM,
+		c.External, c.Issuer, c.IsCA, c.Subject, c.KeyAlgorithm)
 	if err != nil {
 		return err
 	}
@@ -152,12 +264,25 @@ VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 	return nil
 }
 
+// CertificateBySerial 按序列号查证书（导入查重用）。
+func (s *Store) CertificateBySerial(serial string) (*Certificate, error) {
+	rows, err := s.db.Query(`SELECT `+certCols+` FROM certificates WHERE serial = ?`, serial)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return nil, sql.ErrNoRows
+	}
+	return scanCert(rows)
+}
+
 // ListCertificates 按项目（可选）与状态（可选）列出台账，自动刷新过期状态。
 func (s *Store) ListCertificates(projectID int64, status string) ([]Certificate, error) {
 	// 过期状态惰性刷新
 	_, _ = s.db.Exec(`UPDATE certificates SET status = 'expired' WHERE status = 'active' AND not_after < ?`, time.Now().UTC())
 
-	q := `SELECT id, project_id, serial, common_name, sans, not_before, not_after, status, fingerprint, cert_pem, chain_pem, created_at, revoked_at FROM certificates`
+	q := `SELECT ` + certCols + ` FROM certificates`
 	var conds []string
 	var args []any
 	if projectID > 0 {
@@ -190,7 +315,7 @@ func (s *Store) ListCertificates(projectID int64, status string) ([]Certificate,
 
 // CertificateByID 按台账 ID 查证书。
 func (s *Store) CertificateByID(id int64) (*Certificate, error) {
-	rows, err := s.db.Query(`SELECT id, project_id, serial, common_name, sans, not_before, not_after, status, fingerprint, cert_pem, chain_pem, created_at, revoked_at FROM certificates WHERE id = ?`, id)
+	rows, err := s.db.Query(`SELECT `+certCols+` FROM certificates WHERE id = ?`, id)
 	if err != nil {
 		return nil, err
 	}
@@ -201,10 +326,52 @@ func (s *Store) CertificateByID(id int64) (*Certificate, error) {
 	return scanCert(rows)
 }
 
+// SetKeyEscrow 保存加密后的私钥密文（空串 = 删除托管）。
+func (s *Store) SetKeyEscrow(id int64, enc string) error {
+	res, err := s.db.Exec(`UPDATE certificates SET key_escrow = ? WHERE id = ?`, enc, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+// KeyEscrow 读取私钥密文；未托管时返回 sql.ErrNoRows。
+func (s *Store) KeyEscrow(id int64) (string, error) {
+	var enc string
+	if err := s.db.QueryRow(`SELECT key_escrow FROM certificates WHERE id = ?`, id).Scan(&enc); err != nil {
+		return "", err
+	}
+	if enc == "" {
+		return "", sql.ErrNoRows
+	}
+	return enc, nil
+}
+
+// SetCertAnchor 更新证书命中的信任锚（链校验结果，0=未命中）。
+func (s *Store) SetCertAnchor(id, anchorID int64) error {
+	_, err := s.db.Exec(`UPDATE certificates SET anchor_id = ? WHERE id = ?`, anchorID, id)
+	return err
+}
+
 // MarkRevoked 更新吊销状态。
 func (s *Store) MarkRevoked(id int64) error {
 	_, err := s.db.Exec(`UPDATE certificates SET status = 'revoked', revoked_at = ? WHERE id = ?`, time.Now().UTC(), id)
 	return err
+}
+
+// DeleteCertificate 从台账移除记录（取消纳管）。只删台账，不触碰 CA 与证书文件本身。
+func (s *Store) DeleteCertificate(id int64) error {
+	res, err := s.db.Exec(`DELETE FROM certificates WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
 }
 
 // UpdateAfterRenew 续期后更新台账（序列号/有效期/PEM 变化）。
@@ -219,8 +386,9 @@ func scanCert(rows *sql.Rows) (*Certificate, error) {
 	var c Certificate
 	var sans string
 	var revokedAt sql.NullTime
-	if err := rows.Scan(&c.ID, &c.ProjectID, &c.Serial, &c.CommonName, &sans,
-		&c.NotBefore, &c.NotAfter, &c.Status, &c.Fingerprint, &c.CertPEM, &c.ChainPEM, &c.CreatedAt, &revokedAt); err != nil {
+	if err := rows.Scan(&c.ID, &c.ProjectID, &c.AnchorID, &c.Serial, &c.CommonName, &sans,
+		&c.NotBefore, &c.NotAfter, &c.Status, &c.Fingerprint, &c.CertPEM, &c.ChainPEM,
+		&c.External, &c.Issuer, &c.IsCA, &c.Subject, &c.KeyAlgorithm, &c.KeyEscrowed, &c.CreatedAt, &revokedAt); err != nil {
 		return nil, err
 	}
 	if sans != "" {
@@ -236,7 +404,7 @@ func scanCert(rows *sql.Rows) (*Certificate, error) {
 func (s *Store) ExpiringSoon(within time.Duration) ([]Certificate, error) {
 	deadline := time.Now().UTC().Add(within)
 	rows, err := s.db.Query(`
-SELECT id, project_id, serial, common_name, sans, not_before, not_after, status, fingerprint, cert_pem, chain_pem, created_at, revoked_at
+SELECT `+certCols+`
 FROM certificates WHERE status = 'active' AND not_after < ? ORDER BY not_after ASC`, deadline)
 	if err != nil {
 		return nil, err
@@ -251,4 +419,70 @@ FROM certificates WHERE status = 'active' AND not_after < ? ORDER BY not_after A
 		out = append(out, *c)
 	}
 	return out, rows.Err()
+}
+
+// ---- 信任锚 ----
+
+const anchorCols = `id, name, subject, fingerprint, not_before, not_after, cert_pem, created_at`
+
+func scanAnchor(row interface{ Scan(...any) error }) (*TrustAnchor, error) {
+	var a TrustAnchor
+	if err := row.Scan(&a.ID, &a.Name, &a.Subject, &a.Fingerprint, &a.NotBefore, &a.NotAfter, &a.CertPEM, &a.CreatedAt); err != nil {
+		return nil, err
+	}
+	return &a, nil
+}
+
+// AddTrustAnchor 登记信任锚（按 SHA256 指纹去重）。
+func (s *Store) AddTrustAnchor(a *TrustAnchor) error {
+	res, err := s.db.Exec(`INSERT INTO trust_anchors(name, subject, fingerprint, not_before, not_after, cert_pem) VALUES(?, ?, ?, ?, ?, ?)`,
+		a.Name, a.Subject, a.Fingerprint, a.NotBefore.UTC(), a.NotAfter.UTC(), a.CertPEM)
+	if err != nil {
+		return err
+	}
+	a.ID, _ = res.LastInsertId()
+	return nil
+}
+
+// TrustAnchorByFingerprint 按指纹查信任锚（去重用）。
+func (s *Store) TrustAnchorByFingerprint(fp string) (*TrustAnchor, error) {
+	return scanAnchor(s.db.QueryRow(`SELECT `+anchorCols+` FROM trust_anchors WHERE fingerprint = ?`, fp))
+}
+
+// TrustAnchorByID 按 ID 查信任锚。
+func (s *Store) TrustAnchorByID(id int64) (*TrustAnchor, error) {
+	return scanAnchor(s.db.QueryRow(`SELECT `+anchorCols+` FROM trust_anchors WHERE id = ?`, id))
+}
+
+// ListTrustAnchors 列出全部信任锚。
+func (s *Store) ListTrustAnchors() ([]TrustAnchor, error) {
+	rows, err := s.db.Query(`SELECT ` + anchorCols + ` FROM trust_anchors ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []TrustAnchor
+	for rows.Next() {
+		a, err := scanAnchor(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *a)
+	}
+	return out, rows.Err()
+}
+
+// DeleteTrustAnchor 删除信任锚，并把引用它的证书 anchor_id 归零。
+func (s *Store) DeleteTrustAnchor(id int64) error {
+	if _, err := s.db.Exec(`UPDATE certificates SET anchor_id = 0 WHERE anchor_id = ?`, id); err != nil {
+		return err
+	}
+	res, err := s.db.Exec(`DELETE FROM trust_anchors WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
 }

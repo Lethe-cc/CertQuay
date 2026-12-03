@@ -2,6 +2,7 @@
 package caclient
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -13,6 +14,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -86,6 +88,7 @@ func New(cfg Config, rootPEM []byte) (*Client, error) {
 func (c *Client) Health() (*api.HealthResponse, error) { return c.client.Health() }
 
 // Roots 返回信任链 PEM（root + intermediate）。
+// step-ca 的 /roots 只含根，中间 CA 需从 /intermediates.pem 单独取。
 func (c *Client) Roots() ([]byte, error) {
 	resp, err := c.client.Roots()
 	if err != nil {
@@ -95,7 +98,33 @@ func (c *Client) Roots() ([]byte, error) {
 	for _, crt := range resp.Certificates {
 		buf = append(buf, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: crt.Raw})...)
 	}
+	buf = append(buf, c.intermediatesPEM()...)
 	return buf, nil
+}
+
+// intermediatesPEM 取 CA 的中间证书链（SDK 无对应方法，直接请求）。
+func (c *Client) intermediatesPEM() []byte {
+	tr := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: c.pool, MinVersion: tls.VersionTLS12}}
+	if c.pool == nil {
+		// 指纹引导时取 SDK 内部的根池
+		if p := c.client.GetRootCAs(); p != nil {
+			tr.TLSClientConfig.RootCAs = p
+		}
+	}
+	hc := &http.Client{Transport: tr, Timeout: 10 * time.Second}
+	resp, err := hc.Get(strings.TrimSuffix(c.cfg.URL, "/") + "/intermediates.pem")
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil || !bytes.Contains(body, []byte("BEGIN CERTIFICATE")) {
+		return nil
+	}
+	return body
 }
 
 // RootPEM 返回当前信任的 root 证书 PEM（用于落盘缓存）。
