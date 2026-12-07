@@ -194,27 +194,32 @@ step-ca (官方镜像, :9000)
   自动执行 `step ca init`；密码支持 `*_PASSWORD_FILE` 指向 Docker secret
 - 首次启动日志打印一次 provisioner 管理密码（随后临时文件删除，务必保存）
 
-### 5.2 docker-compose（已落地）
+### 5.2 docker-compose（已落地，容器化一键部署）
+
+两个服务均本地构建（`certquay/ca:local`、`certquay/server:local`）；CA 用官方镜像
+的 entrypoint 完成 init 后离线注入 claims/模板，前端内嵌进 server 单端口提供 UI+API。
+完整编排见仓库根 `docker-compose.yml`，部署步骤见 [deployment.md §3.0](deployment.md)。
 
 ```yaml
 services:
-  step-ca:   # 官方镜像，零定制
-    image: smallstep/step-ca:latest
+  step-ca:   # 本地镜像：FROM smallstep/step-ca + ca/entrypoint.sh（自动 init + 注入）
+    build: { context: ., dockerfile: ca/Dockerfile }
     ports: ["9000:9000"]
-    volumes: [step-data:/home/step]
+    volumes: [step-data:/home/step, "./secrets:/run/secrets:ro"]
     environment:
       DOCKER_STEPCA_INIT_NAME: "CertQuay CA"
-      DOCKER_STEPCA_INIT_DNS_NAMES: "localhost,step-ca"
+      DOCKER_STEPCA_INIT_DNS_NAMES: "localhost,step-ca,127.0.0.1"
       DOCKER_STEPCA_INIT_PROVISIONER_NAME: "certquay"
-      DOCKER_STEPCA_INIT_PASSWORD_FILE: /run/secrets/ca_password
+      DOCKER_STEPCA_INIT_PASSWORD_FILE: /run/secrets/ca_password.txt
       DOCKER_STEPCA_INIT_ACME: "true"
-    secrets: [ca_password]
-  server:    # 自研适配层，唯一需要自写 Dockerfile 的服务
-    build: ./server
+      CERTQUAY_MAX_DUR: "867240h"
+  server:    # 本地镜像：多阶段内嵌 web/dist，单端口 UI + API，首启自动 TOFU 引导
+    build: { context: ., dockerfile: server/Dockerfile }
     ports: ["8080:8080"]
-    environment:
-      CERTQUAY_CA_URL: https://step-ca:9000
-    volumes: [server-data:/data]
+    volumes: [server-data:/data, "./secrets:/secrets"]
+    environment: { CERTQUAY_CA_URL: "https://step-ca:9000" }
+    depends_on:
+      step-ca: { condition: service_healthy }
 ```
 
 ### 5.3 环境踩坑记录（Debian 13）
@@ -392,7 +397,7 @@ claims 对齐），项目绑定实例后签发/续期/吊销走对应 CA。设�
 | 签发 403 duration 超限 | provisioner 默认 claims `maxTLSCertDuration=24h`（+1m 容差）。请求 720h 被拒；改默认 24h，长有效期需调 provisioner claims（M2 /admin） |
 | `jose.Signed(...).Claims(...)` 序列化 | go.step.sm/crypto 底层是 go-jose **v3**：用 `CompactSerialize()`（v4 才有 `Serialize()`） |
 | 私钥 PEM | `pemutil.Serialize(priv, pemutil.WithPKCS8(true))` 输出 PKCS#8 |
-| root 信任引导 | 首次用 `CERTQUAY_ROOT_FINGERPRINT`（容器日志）经 `/root/<sha256>` TOFU 引导，成功后缓存 `data/root_ca.pem`，后续启动免指纹 |
+| root 信任引导 | 优先用缓存 `data/root_ca.pem`；其次 `CERTQUAY_ROOT_FINGERPRINT` 经 `/root/<sha256>` 严格引导；两者皆无时自动 TOFU（跳过 TLS 校验取 `/roots.pem` 自签根，打印指纹供核对后落盘缓存），compose 一键部署免手工设指纹 |
 
 #### M1 实现结构（已落地代码）
 
@@ -458,10 +463,14 @@ web/src/
 - [x] 信任根管理 A+B（§7：只读面板 + 外部信任锚登记/删除 + 签名链校验 +
   锚变更全台账重校验）+ 项目↔根关联（§7.4：插入项目/自动登记与关联/面板项目标签）；
   [ ] C 多 CA 每项目独立根（camgr，暂缓）
-- [ ] provisioner claims 管理（有效期上限等，当前默认 24h）
+- [ ] provisioner claims 管理（有效期上限等；容器化 CA 镜像 entrypoint 已自动注入
+  99 年上限，仅官方镜像手工部署需 `step ca provisioner update`）
 
 ### M3 — 生产化
-- [ ] server Dockerfile + 前端静态文件打包进同镜像
+- [x] server Dockerfile + 前端静态文件打包进同镜像（`server/Dockerfile` 多阶段：node
+  构建 → `internal/webui` embed dist → alpine 运行；单端口 :8080 提供 UI + API）
+- [x] CA 本地镜像 + 一键部署（`ca/Dockerfile`+`entrypoint.sh` 首启自动 init 并离线注入
+  max-dur/用途模板；compose 两个服务 `up -d` 起全部，server 首启自动 TOFU 引导免手工指纹）
 - [x] 私钥保管策略（§6 模式 B：默认托管可取消，`off` 回退模式 A）；[ ] 项目级策略配置 / KMS 主密钥
 - [ ] 台账换 Postgres（可选）、备份策略
 - [ ] 审计日志、操作记录

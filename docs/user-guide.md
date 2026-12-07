@@ -1,7 +1,9 @@
 # CertQuay 使用手册
 
-> 面向日常使用者：Web 界面（http://localhost:5173）完成证书全生命周期操作。
-> 部署与环境配置见 [deployment.md](deployment.md)，设计方案见 [design.md](design.md)。
+> 面向日常使用者：Web 界面完成证书全生命周期操作。
+> 容器化部署访问 **http://localhost:8080**（UI 与 API 同端口）；开发模式（Vite dev
+> server）访问 http://localhost:5173。部署与环境配置见 [deployment.md](deployment.md)，
+> 设计方案见 [design.md](design.md)。
 > 界面支持中英文（右上角 EN/中文 切换），本手册以中文界面为准。
 
 ---

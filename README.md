@@ -7,46 +7,67 @@
 
 证书码头 —— 基于 [step-ca](https://github.com/smallstep/certificates) 的多项目 mTLS 证书管理台。
 
-- **web/** — React + Vite 前端（证书列表、签发、下载、到期提醒）
-- **server/** — Go 适配层（封装 step-ca API + SQLite 台账）
-- **step-ca** — 官方镜像 `smallstep/step-ca`，零定制
+- **web/** — React + Vite 前端（证书列表、签发、下载、到期提醒）；构建产物内嵌进 server
+- **server/** — Go 适配层（封装 step-ca API + SQLite 台账 + 内嵌前端，单端口提供 UI + API）
+- **ca/** — CA 镜像（官方 `smallstep/step-ca` + entrypoint 自动 init / 注入 claims 与用途模板）
 
-## 快速开始（开发模式）
+## 快速开始（Docker 一键部署，推荐）
 
 ```bash
-# 0. 首次克隆后创建密码文件（secrets/ 不入 git，需本地生成）
+# 1. 首次克隆后创建密码文件（secrets/ 不入 git，需本地生成）
 #    step-ca init 用同一个密码加密 CA 密钥和 JWK provisioner 密钥，
 #    所以两个文件内容相同；权限 0600
 mkdir -p secrets && chmod 700 secrets
 (umask 077; openssl rand -base64 24 | tr -d '\n' > secrets/ca_password.txt)
+cp secrets/ca_password.txt secrets/provisioner_password.txt && chmod 600 secrets/*.txt
+
+# 2. 构建并启动（首次约 3–5 分钟：镜像内自动完成 CA init、99 年上限、用途模板）
+docker compose up -d --build
+
+# 3. 打开管理台（UI 与 API 同端口）
+#    http://localhost:8080
+```
+
+server 首次启动自动 TOFU 引导 CA 信任根（日志打印指纹供核对）并在卷内缓存，
+无需手工设置 `CERTQUAY_ROOT_FINGERPRINT`；`secrets/vault_key.txt`（私钥保管主密钥）
+在首次签发托管证书时自动生成，**请立即离线备份**。详见
+[部署手册 §3.0](docs/deployment.md)。
+
+停止用 `docker compose stop` / `down`（**不要加 `-v`**，否则连 CA 卷一起删＝换根）。
+
+## 快速开始（开发模式）
+
+适合改代码调试：CA 用容器，server `go run`，前端 Vite dev server 热更新（:5173 代理 `/api` → `:8080`）。
+开发模式下 §1.5/§1.6 仍需手工执行（若 CA 用的是 `certquay/ca:local` 镜像则已自动完成，直接跳到第 2 步）。
+
+```bash
+# 0. 首次克隆后创建密码文件（同上）
+mkdir -p secrets && chmod 700 secrets
+(umask 077; openssl rand -base64 24 | tr -d '\n' > secrets/ca_password.txt)
 cp secrets/ca_password.txt secrets/provisioner_password.txt
 
-# 1. 启动 step-ca（需要 docker）
+# 1. 启动 step-ca（官方镜像时需手工执行 1.5/1.6；certquay/ca 镜像自动完成）
 docker compose up -d step-ca
 
-# 1.5 提高签发有效期上限到 99 年（provisioner 默认只允许 24h；只需执行一次，
-#     配置持久化在 step-data 卷；重建 CA 卷后需重新执行）
-docker exec -i certquay-step-ca-1 sh -c 'cat > /tmp/pw.txt' < secrets/ca_password.txt
-docker exec certquay-step-ca-1 step ca provisioner update certquay \
+# 1.5 提高签发有效期上限到 99 年（官方镜像且首次时执行）
+docker exec -i certquay-step-ca sh -c 'cat > /tmp/pw.txt' < secrets/ca_password.txt
+docker exec certquay-step-ca step ca provisioner update certquay \
   --x509-max-dur=867240h --ca-config=/home/step/config/ca.json --password-file=/tmp/pw.txt
-docker exec certquay-step-ca-1 rm /tmp/pw.txt
-docker kill --signal=HUP certquay-step-ca-1   # 热加载新 claims
+docker exec certquay-step-ca rm /tmp/pw.txt
+docker kill --signal=HUP certquay-step-ca   # 热加载新 claims
 
-# 1.6 应用用途模板（签发区分服务端/客户端 EKU 必需；幂等，只需一次，
-#     同样持久化在 step-data 卷，重建 CA 卷后需重新执行）
-./deploy/apply-ca-template.sh
+# 1.6 应用用途模板（官方镜像且首次时执行；幂等）
+./deploy/apply-ca-template.sh certquay-step-ca
 
-# 2. 启动适配层（默认连接 https://localhost:9000）
-#    首次运行需设置 root 指纹（见 step-ca 容器日志 "Root fingerprint"），
-#    引导成功后自动缓存 server/data/root_ca.pem，之后可省略
-cd server
-CERTQUAY_ROOT_FINGERPRINT=<容器日志中的指纹> go run .
+# 2. 启动适配层（默认连接 https://localhost:9000；首次自动 TOFU 引导，无需设指纹；
+#    磁盘上有 web/dist 时 :8080 也会直接提供 UI）
+cd server && go run .
 
-# 3. 启动前端（代理 /api -> :8080）
+# 3. 启动前端（:5173 代理 /api -> :8080，热更新）
 cd web && npm install && npm run dev
 ```
 
-浏览器打开 http://localhost:5173
+浏览器打开 http://localhost:5173（或 server `go run` 且磁盘已有 `web/dist` 时直接开 http://localhost:8080）
 
 > 💡 国内网络：Go 依赖与工具链（go.mod 要求 go ≥ 1.26，本机 go 较旧时会自动下载）用
 > `go env -w GOPROXY=https://mirrors.aliyun.com/goproxy/,https://goproxy.cn,direct`
@@ -60,9 +81,9 @@ cd web && npm install && npm run dev
 ### 使用流程
 
 1. **签发**：左侧表单填 Common Name 与 SANs（支持 DNS / IP / email），选有效期
-   （1/8/24 小时、7 天、3 个月、1 年、10 年、最长 99 年；需先执行快速开始 1.5
-   提高 provisioner 上限，否则 CA 仍按默认 24h 封顶）与用途（通用/服务端/客户端，
-   需先执行 1.6 应用模板），可选生效时间（支持回溯过去），点击「🔏 签发」。
+   （1/8/24 小时、7 天、3 个月、1 年、10 年、最长 99 年；官方 step-ca 镜像需先执行快速开始 1.5
+   提高 provisioner 上限，`certquay/ca` 镜像或 Docker 一键部署已自动注入）与用途（通用/服务端/客户端，
+   同样由 CA 镜像自动注入模板），可选生效时间（支持回溯过去），点击「🔏 签发」。
    默认勾选「🔐 加密托管私钥」，可取消勾选回到“私钥仅下发一次”模式
 2. **私钥保管**：托管时私钥用主密钥 **AES-256-GCM 加密后入库**（台账行带 🔐私钥 标记），
    可随时点行内「私钥」下载、「删钥」移除托管；未托管时签发面板的
@@ -172,19 +193,25 @@ curl -X POST http://localhost:8080/api/certificates \
 
 ```
 CertQuay/
-├── docker-compose.yml        # step-ca + server 编排（server 镜像待 M3）
-├── deploy/                   # apply-ca-template.sh 用途模板注入 + leaf-template.json
+├── docker-compose.yml        # step-ca + server 编排（两个镜像均本地构建，一条 up -d 起全部）
+├── .dockerignore             # 构建上下文排除 secrets/、node_modules、数据等
+├── ca/                       # CA 镜像
+│   ├── Dockerfile            #   FROM smallstep/step-ca + 预置模板
+│   └── entrypoint.sh         #   首启自动 init + 离线注入 max-dur/用途模板（幂等）
+├── deploy/                   # apply-ca-template.sh 手工用途模板注入 + leaf-template.json
 ├── secrets/                  # CA / provisioner 密码 + 私钥保管主密钥（0600，不入 git）
 ├── docs/                     # deployment.md 部署手册 / user-guide.md 使用手册 /
 │                             #   design.md 设计方案 / trust-roots-plan.md 信任根方案 /
 │                             #   openssl-migration.md openssl 脚本迁移对照 /
 │                             #   cert-export-mtls.md 导出与 mTLS 配置指导
 ├── server/                   # Go 适配层
-│   ├── main.go               # 配置加载、root 引导、路由装配
+│   ├── Dockerfile            #   多阶段：node 构建前端 → 内嵌进 Go 二进制 → alpine 运行
+│   ├── main.go               #   配置加载、root 引导（含 TOFU）、路由装配
 │   └── internal/
-│       ├── caclient/         # step-ca SDK 封装（OTT / Sign / Renew / Revoke）
+│       ├── caclient/         # step-ca SDK 封装（OTT / Sign / Renew / Revoke / TOFU 引导）
 │       ├── store/            # SQLite 台账（modernc.org/sqlite，纯 Go 免 CGO）
 │       ├── keyvault/         # 私钥保管：AES-256-GCM 加解密（主密钥文件）
+│       ├── webui/            # 内嵌前端静态资源（embed dist，缺失时回退磁盘/跳过）
 │       └── api/              # /api/* HTTP handlers
 └── web/                      # React + Vite 前端（TS）
     └── src/
@@ -203,27 +230,30 @@ cd server && go build ./... && go vet ./...
 
 # web：类型检查 + 生产构建
 cd web && npm run build
+
+# 容器：本地构建两个镜像
+docker compose build
 ```
 
-运行时数据在 `server/data/`（台账 `certquay.db` + 信任根缓存 `root_ca.pem`），
-已 gitignore；删除后需重新用指纹引导。
+运行时数据：容器化在卷 `server-data`（`/data` 下台账 `certquay.db` + 信任根缓存
+`root_ca.pem`）；开发模式在 `server/data/`。均已 gitignore / 卷持久化，删除后
+server 重启会自动 TOFU 重新引导信任根。
 
 ## 架构
 
 ```
-浏览器 (React, :5173 dev)
-   │ /api/*
-   ▼
-certquay-server (Go, :8080)
-   ├─ SQLite 台账（项目/证书记录，step-ca 无证书列表 API，自建）
-   ├─ OTT 生成：/provisioners 取 kid → encrypted-key JWE 密码解密
-   │            → ES256 签 JWT（iss/sub/aud/sans/jti，头带 kid）
-   ├─ 签发：生成 ECDSA P-256 密钥对 + CSR → POST /sign
-   │        私钥默认 AES-256-GCM 加密入库（模式 B，可关；关后仅下发一次）
-   ├─ 续期：托管私钥解密代提 / 客户端上传私钥 → mTLS POST /renew
-   └─ 吊销：OTT POST /revoke（passive，入 CRL）；透传 /health /roots
-   ▼ HTTPS（root 指纹 TOFU 引导，缓存 data/root_ca.pem）
-step-ca (:9000)
+浏览器 ──UI + /api/*──▶ certquay-server (Go, :8080, 前端内嵌)
+                           ├─ 内嵌 web/dist（构建期打进二进制；单端口 UI + API）
+                           ├─ SQLite 台账（项目/证书记录，step-ca 无证书列表 API，自建）
+                           ├─ OTT 生成：/provisioners 取 kid → encrypted-key JWE 密码解密
+                           │            → ES256 签 JWT（iss/sub/aud/sans/jti，头带 kid）
+                           ├─ 签发：生成 ECDSA P-256 密钥对 + CSR → POST /sign
+                           │        私钥默认 AES-256-GCM 加密入库（模式 B，可关；关后仅下发一次）
+                           ├─ 续期：托管私钥解密代提 / 客户端上传私钥 → mTLS POST /renew
+                           └─ 吊销：OTT POST /revoke（passive，入 CRL）；透传 /health /roots
+   ▼ HTTPS（无缓存时自动 TOFU 引导，缓存卷内 root_ca.pem，此后严格校验）
+step-ca (certquay/ca:local, :9000)
+   └─ entrypoint：首启 step ca init + 离线注入 max-dur(99y)/用途模板（幂等）
 ```
 
 ## 安全说明
@@ -250,4 +280,6 @@ step-ca (:9000)
 - [x] 文档：部署手册 / 使用手册 / 设计文档 / openssl 迁移对照 / 导出与 mTLS 指导（docs/）
 - [ ] 到期扫描与自动续期（当前：仅到期提醒查询；托管私钥已为自动续期铺路）
 - [ ] provisioner ↔ 项目映射管理（/admin API）
-- [ ] server Dockerfile（compose 的 server 服务需要，M3）
+- [x] server Dockerfile + 前端内嵌 + CA 本地镜像 + compose 一键部署（M3 完成：
+  `ca/Dockerfile`+`entrypoint.sh` 自动 init/注入 claims 与模板、`server/Dockerfile`
+  多阶段内嵌 `web/dist` 单端口 UI+API、`.dockerignore`；TOFU 自动引导免手工指纹）

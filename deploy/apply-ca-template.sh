@@ -12,7 +12,7 @@
 # 注意：ca.json 存于 step-data 卷，容器重启不丢；但删除卷重建后需重新执行本脚本。
 set -euo pipefail
 
-CONTAINER="${1:-certquay-step-ca-1}"
+CONTAINER="${1:-certquay-step-ca}"
 PROVISIONER="${2:-certquay}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TEMPLATE_FILE="$SCRIPT_DIR/leaf-template.json"

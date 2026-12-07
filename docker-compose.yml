@@ -1,36 +1,64 @@
 services:
   step-ca:
-    image: smallstep/step-ca:latest
+    build:
+      context: .
+      dockerfile: ca/Dockerfile
+    image: certquay/ca:local
+    container_name: certquay-step-ca
     ports:
       - "9000:9000"
     volumes:
       - step-data:/home/step
+      # 目录挂载（非单文件）：首启 init 读取密码；缺失则 CA 无法解密私钥
+      - ./secrets:/run/secrets:ro
     environment:
       DOCKER_STEPCA_INIT_NAME: "CertQuay CA"
-      DOCKER_STEPCA_INIT_DNS_NAMES: "localhost,step-ca"
+      DOCKER_STEPCA_INIT_DNS_NAMES: "localhost,step-ca,127.0.0.1"
       DOCKER_STEPCA_INIT_PROVISIONER_NAME: "certquay"
-      DOCKER_STEPCA_INIT_PASSWORD_FILE: /run/secrets/ca_password
+      DOCKER_STEPCA_INIT_PASSWORD_FILE: /run/secrets/ca_password.txt
       DOCKER_STEPCA_INIT_ACME: "true"
-    secrets:
-      - ca_password
+      # ca/entrypoint.sh 使用：provisioner 名 + 有效期上限（默认 99 年）
+      CERTQUAY_PROVISIONER: "certquay"
+      CERTQUAY_MAX_DUR: "867240h"
+    healthcheck:
+      test: ["CMD", "step", "ca", "health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 40s
     restart: unless-stopped
 
   server:
-    build: ./server
+    build:
+      context: .
+      dockerfile: server/Dockerfile
+    image: certquay/server:local
+    container_name: certquay-server
     ports:
       - "8080:8080"
+    volumes:
+      - server-data:/data
+      # vault_key.txt 首启自动生成 → 需可写，挂载目录
+      - ./secrets:/secrets
     environment:
       CERTQUAY_CA_URL: https://step-ca:9000
       CERTQUAY_LISTEN: ":8080"
-    volumes:
-      - server-data:/data
+      CERTQUAY_DATA_DIR: /data
+      CERTQUAY_PROVISIONER: certquay
+      CERTQUAY_PROVISIONER_PASSWORD_FILE: /secrets/provisioner_password.txt
+      CERTQUAY_VAULT_KEY_FILE: /secrets/vault_key.txt
+      # 无需手设指纹：无缓存时自动 TOFU 引导并在日志打印指纹
+      # CERTQUAY_ROOT_FINGERPRINT: ""
     depends_on:
-      - step-ca
+      step-ca:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
     restart: unless-stopped
-
-secrets:
-  ca_password:
-    file: ./secrets/ca_password.txt
 
 volumes:
   step-data:

@@ -419,3 +419,48 @@ func Fingerprint(der []byte) string {
 	sum := sha256.Sum256(der)
 	return hex.EncodeToString(sum[:])
 }
+
+// FetchRootTOFU 无校验地取回 CA root 证书 PEM（首次引导用，TOFU 模式：
+// 取回后计算并打印指纹，由运维核对）。仅在无缓存且无指纹的引导场景使用。
+func FetchRootTOFU(caURL string) ([]byte, error) {
+	tr := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}}
+	hc := &http.Client{Transport: tr, Timeout: 10 * time.Second}
+	resp, err := hc.Get(strings.TrimSuffix(caURL, "/") + "/roots.pem")
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("GET /roots.pem: %d", resp.StatusCode)
+	}
+	// 取第一张自签证书作为 root
+	for rest := body; len(rest) > 0; {
+		var blk *pem.Block
+		blk, rest = pem.Decode(rest)
+		if blk == nil {
+			break
+		}
+		crt, err := x509.ParseCertificate(blk.Bytes)
+		if err != nil {
+			return nil, err
+		}
+		if crt.Subject.String() == crt.Issuer.String() {
+			return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: crt.Raw}), nil
+		}
+	}
+	return nil, fmt.Errorf("roots.pem 中未找到自签根证书")
+}
+
+// TOFUVerify 打印 root PEM 的 SHA256 指纹供人工核对，返回指纹字符串。
+func TOFUVerify(rootPEM []byte) string {
+	blk, _ := pem.Decode(rootPEM)
+	if blk == nil {
+		return ""
+	}
+	sum := sha256.Sum256(blk.Bytes)
+	return hex.EncodeToString(sum[:])
+}

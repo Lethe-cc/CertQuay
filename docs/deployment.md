@@ -1,6 +1,6 @@
 # CertQuay 部署手册
 
-> 适用范围：开发模式（step-ca 容器 + Go 适配层 + Vite 前端）与内网单机部署。
+> 适用范围：**容器化一键部署**（推荐，§3.0）与开发模式（step-ca 容器 + Go 适配层 + Vite 前端）。
 > 当前**无登录鉴权**，只应部署在本机或可信内网（详见 §8 安全边界）。
 > 设计方案见 [design.md](design.md)，日常操作见 [user-guide.md](user-guide.md)。
 
@@ -10,24 +10,25 @@
 
 | 组件 | 技术 | 端口 | 数据位置 |
 |---|---|---|---|
-| step-ca | 官方镜像 `smallstep/step-ca`（零定制） | `:9000` HTTPS | docker 卷 `step-data`（`/home/step`：配置、CA 密钥、badger DB） |
-| certquay-server | Go 适配层（step-ca SDK + SQLite 台账） | `:8080` HTTP | `server/data/`（`certquay.db` + `root_ca.pem`） |
-| web | React + Vite（TS） | `:5173`（dev） | 无状态；dev 代理 `/api` → `:8080` |
+| step-ca | 本地镜像 `certquay/ca:local`（基于官方 `smallstep/step-ca`，entrypoint 自动 init + 注入 claims/模板） | `:9000` HTTPS | docker 卷 `step-data`（`/home/step`：配置、CA 密钥、badger DB） |
+| certquay-server | Go 适配层（step-ca SDK + SQLite 台账 + **内嵌前端**）镜像 `certquay/server:local` | `:8080` HTTP（UI + API 单端口） | docker 卷 `server-data`（`/data`：`certquay.db` + `root_ca.pem`） |
+| secrets/ | CA 密码 / provisioner 密码 / vault 主密钥 | — | 宿主机 `secrets/`（bind mount，不入 git、不入镜像） |
+| web（开发模式） | React + Vite（TS） | `:5173`（dev，仅开发） | 无状态；dev 代理 `/api` → `:8080`；生产构建内嵌进 server 镜像 |
 
 ```
-浏览器 ──/api──▶ certquay-server(:8080) ──HTTPS──▶ step-ca(:9000)
-                     │
-                     ├─ SQLite 台账（项目/证书/信任锚）
-                     └─ secrets/（provisioner 密码 + 私钥保管主密钥）
+浏览器 ──▶ certquay-server(:8080) ──HTTPS──▶ step-ca(:9000)
+              │  └ 同一端口提供 UI + /api（前端内嵌）
+              ├─ SQLite 台账（项目/证书/信任锚，卷 server-data）
+              └─ secrets/（provisioner 密码 + 私钥保管主密钥）
 ```
 
 ## 2. 前置条件
 
 - **Docker**（含 compose 插件）。Debian/Ubuntu：`sudo apt install docker.io containerd`，
   `sudo usermod -aG docker $USER` 后**重新登录**（组变更不作用于旧会话）
-- **Go ≥ 1.24**（go.mod 要求 1.26，本机较旧时自动下载工具链；需要能访问 GOPROXY）
-- **Node.js ≥ 18** + npm（仅前端构建/开发需要）
 - openssl（生成密码文件）
+- 仅开发模式额外需要：**Go ≥ 1.24**（go.mod 要求 1.26，本机较旧时自动下载工具链）、
+  **Node.js ≥ 18** + npm（§3.1–§3.5 手动路径；容器化部署在镜像内构建，无需本机安装）
 
 国内网络注意：
 - Go 依赖：`go env -w GOPROXY=https://mirrors.aliyun.com/goproxy/,https://goproxy.cn,direct`
@@ -40,6 +41,58 @@
   旧 lockfile 锁定 npmmirror 地址时先删除重新生成
 
 ## 3. 首次部署步骤
+
+### 3.0 一键容器化部署（推荐）
+
+前端已内嵌进 server 镜像（单端口提供 UI + API），CA 镜像的 entrypoint 会在首次
+启动时自动完成 `step ca init` 并注入 §3.3（99 年上限）与 §3.3b（用途模板）所需
+配置（每次启动幂等校验，重建卷后自动重来）——因此全新部署只需三步：
+
+```bash
+cd CertQuay
+
+# 1) 生成密码（只需 ca_password.txt；provisioner 密码内容相同）
+mkdir -p secrets && chmod 700 secrets
+(umask 077; openssl rand -base64 24 | tr -d '\n' > secrets/ca_password.txt)
+cp secrets/ca_password.txt secrets/provisioner_password.txt && chmod 600 secrets/*.txt
+
+# 2) 构建并启动（首次拉基础镜像 + 镜像内 npm ci / go build，约 3–5 分钟）
+docker compose up -d --build
+
+# 3) 打开管理台
+#    http://localhost:8080   （UI 与 /api 同端口，无需另起前端）
+```
+
+验证：
+
+```bash
+docker compose ps                     # 两个服务均 healthy
+curl -s localhost:8080/api/health     # {"ca":"ok","keyVault":true,"server":"ok"}
+```
+
+首次 `up` 会依次发生（均自动，无需人工干预）：
+
+1. **step-ca**：卷内无 `ca.json` → 借用官方 entrypoint 用 `secrets/ca_password.txt`
+   完成 init；随后 `step ca provisioner update --ca-config`（离线模式）写入
+   `maxTLSCertDuration=867240h` 与 leaf 用途模板（`ca/entrypoint.sh`，幂等）
+2. **server**：卷内无 `root_ca.pem` 缓存 → 对 CA 做 TOFU 引导（日志打印根指纹，
+   可与 `docker compose logs step-ca` 核对），成功后缓存进 `server-data` 卷；
+   初始化台账 DB 与默认项目；首次签发托管私钥时自动生成 `secrets/vault_key.txt`
+   （**请立即离线备份**，见 §5）
+
+要点与注意：
+
+- **uid**：server 容器以 uid 1000 运行（与常见单用户 Linux 宿主及 step-ca 官方镜像
+  一致）。若宿主用户 uid 不是 1000 且用 bind mount `./secrets`，读不到密码文件，
+  给 server 服务加 `user: "UID:GID"`（compose）即可
+- **删卷 = 换根**（同 §3.2）：`docker compose down` 不加 `-v` 不会删卷；
+  切勿 `down -v`，否则 CA 与台账全丢
+- **构建网络**：国内网络下 Go 依赖走阿里云 GOPROXY、npm 走官方源（Dockerfile 默认，
+  可用 `--build-arg GOPROXY=... / NPM_REGISTRY=...` 覆盖）；Docker Hub 拉取超时见 §2
+- 镜像名 `certquay/ca:local`、`certquay/server:local`，可自行 tag/push 到内网仓库
+
+下方 §3.1–§3.6 是**开发模式**（本机 `go run` + Vite dev server）与手工分步部署的
+流程，用于日常改代码调试；生产/试用直接用 §3.0。
 
 ### 3.1 密码文件（secrets/ 不入 git，必须本地生成）
 
@@ -55,6 +108,9 @@ cp secrets/ca_password.txt secrets/provisioner_password.txt
 
 ### 3.2 启动 step-ca
 
+> 容器化 §3.0 用本地 `certquay/ca:local` 镜像，init 与配置注入全自动。
+> 下面命令适用于**官方 `smallstep/step-ca` 镜像手工部署**场景。
+
 ```bash
 docker compose up -d step-ca
 docker compose logs step-ca | grep -i fingerprint   # 记下 Root fingerprint
@@ -65,26 +121,31 @@ docker compose logs step-ca | grep -i fingerprint   # 记下 Root fingerprint
 
 ### 3.3 提高签发有效期上限（只需一次）
 
+> 容器化部署（§3.0）：`ca/entrypoint.sh` 首次启动已自动完成，跳过本节。
+> 仅当用官方 `smallstep/step-ca` 镜像手工起 CA 时按下面执行。
+
 provisioner 出厂默认 `maxTLSCertDuration=24h`，前端提供最长 99 年选项，需先放宽：
 
 ```bash
-docker exec -i certquay-step-ca-1 sh -c 'cat > /tmp/pw.txt' < secrets/ca_password.txt
-docker exec certquay-step-ca-1 step ca provisioner update certquay \
+docker exec -i <CA容器名> sh -c 'cat > /tmp/pw.txt' < secrets/ca_password.txt
+docker exec <CA容器名> step ca provisioner update certquay \
   --x509-max-dur=867240h --ca-config=/home/step/config/ca.json --password-file=/tmp/pw.txt
-docker exec certquay-step-ca-1 rm /tmp/pw.txt
-docker kill --signal=HUP certquay-step-ca-1   # 热加载新 claims，无需重启
+docker exec <CA容器名> rm /tmp/pw.txt
+docker kill --signal=HUP <CA容器名>   # 热加载新 claims，无需重启
 ```
 
-claims 持久化在 `step-data` 卷；**重建 CA 卷后需重新执行**。
+claims 持久化在 `step-data` 卷；**重建 CA 卷后需重新执行**（§3.0 镜像则自动重注入）。
 
 ### 3.3b 应用用途模板（只需一次，签发区分服务端/客户端及 O/OU 必需）
+
+> 容器化部署（§3.0）：同理由 CA 镜像自动注入，跳过本节。
 
 step-ca 在 provisioner 未配自定义模板时固定签双 EKU（serverAuth+clientAuth）
 且忽略请求里的 templateData。执行以下脚本把 `deploy/leaf-template.json`
 注入 `certquay` provisioner 并重启 CA：
 
 ```bash
-./deploy/apply-ca-template.sh          # 幂等，可重复执行；需 docker + python3
+./deploy/apply-ca-template.sh [CA容器名]   # 幂等，可重复执行；需 docker + python3
 ```
 
 之后签发请求可用 `purpose: server|client|both` 选择 EKU/KU（语义对齐
@@ -94,29 +155,37 @@ step-ca 在 provisioner 未配自定义模板时固定签双 EKU（serverAuth+cl
 卷，**重建 CA 卷后需与 §3.3 一起重新执行**。未执行时 purpose/O/OU 参数
 不报错，但一律签出双用途、Subject 仅 CN 的证书（与旧行为一致）。
 
-### 3.4 启动适配层
+### 3.4 启动适配层（开发模式 / 手工路径）
 
 ```bash
 cd server
-CERTQUAY_ROOT_FINGERPRINT=<3.2 记下的指纹> go run .
+go run .        # 无需设指纹：无缓存时自动 TOFU 引导并在日志打印指纹
 ```
 
-- 首次用指纹经 `/root/<sha256>` TOFU 引导建立对 CA 的信任，成功后缓存
-  `server/data/root_ca.pem`，**之后启动可省略指纹**
-- 同时自动完成：建 `server/data/certquay.db`（WAL）、默认项目 `default`、
-  生成私钥保管主密钥 `secrets/vault_key.txt`（0600，**请立即离线备份**，
+- 引导优先顺序：`server/data/root_ca.pem` 缓存 → `CERTQUAY_ROOT_FINGERPRINT`（若设置）
+  → 自动 TOFU（`InsecureSkipVerify` 取 `/roots.pem` 中自签根，打印指纹供核对）。
+  容器化部署（§3.0）走自动 TOFU，无需手工设指纹；不受信网络环境应手设
+  `CERTQUAY_ROOT_FINGERPRINT` 以严格校验
+- 引导成功后缓存 `root_ca.pem`，后续启动直接复用
+- 同时自动完成：建 `certquay.db`（WAL）、默认项目 `default`、
+  首次托管时生成私钥保管主密钥 `secrets/vault_key.txt`（0600，**请立即离线备份**，
   丢失则托管私钥无法解密；不需要保管功能可设 `CERTQUAY_VAULT_KEY_FILE=off`）
 
-生产建议编译为二进制运行：`go build -o certquay-server .`。
+生产建议用 §3.0 容器化，或编译为二进制运行：`go build -o certquay-server .`。
 
-### 3.5 启动前端
+### 3.5 前端
+
+容器化部署无需单独启动前端——`web/dist` 已在 `server/Dockerfile` 构建期内嵌进二进制，
+`:8080` 直接提供 UI + API（见 §3.0）。
+
+开发模式改前端时另起 Vite dev server（热更新，代理 `/api` → `:8080`）：
 
 ```bash
-cd web && npm install && npm run dev    # http://localhost:5173，代理 /api → :8080
+cd web && npm install && npm run dev    # http://localhost:5173
 ```
 
-生产构建：`npm run build` → `web/dist/` 静态文件，用任意静态服务器托管，
-并把 `/api` 反向代理到 `:8080`（nginx 示例见 §6）。
+（若要手工把已构建的 `web/dist` 内嵌进本机 `go run`：dist 需位于
+`server/internal/webui/dist/`，或 `go run` 时磁盘存在 `web/dist`——适配层会回退读取。）
 
 ### 3.6 验证
 
@@ -125,7 +194,8 @@ curl -s localhost:8080/api/health          # server + CA 均 ok
 curl -s localhost:8080/api/roots | grep -c 'BEGIN CERTIFICATE'   # 应为 2（根 + 中间）
 ```
 
-浏览器打开 http://localhost:5173，顶栏状态应为 `CA ok · server ok`；
+浏览器打开 **http://localhost:8080**（容器化 / 内嵌前端）或
+http://localhost:5173（开发模式），顶栏状态应为 `CA ok · server ok`；
 点 🛡️ 信任根应看到 Root CA（根·自签）与 Intermediate CA 两张卡片。
 
 ## 4. 环境变量一览（server）
@@ -141,6 +211,11 @@ curl -s localhost:8080/api/roots | grep -c 'BEGIN CERTIFICATE'   # 应为 2（�
 | `CERTQUAY_ROOT_FILE` | `<data>/root_ca.pem` | root 缓存文件 |
 | `CERTQUAY_VAULT_KEY_FILE` | `../secrets/vault_key.txt` | 私钥保管主密钥（base64 32 字节，缺失自动生成 0600）；`off` 禁用保管 |
 
+> 容器化部署（§3.0）由 compose 统一设为容器内路径：`CERTQUAY_DATA_DIR=/data`、
+> `CERTQUAY_CA_URL=https://step-ca:9000`、密码/密钥文件在 `/secrets/`（bind mount
+> 宿主 `./secrets`）。CA 镜像额外读 `CERTQUAY_PROVISIONER` / `CERTQUAY_MAX_DUR`
+> （entrypoint 注入 claims 用）。改这些直接编辑 docker-compose.yml 的 `environment`。
+
 ## 5. 数据、备份与迁移
 
 | 数据 | 位置 | 丢失后果 | 备份建议 |
@@ -148,19 +223,34 @@ curl -s localhost:8080/api/roots | grep -c 'BEGIN CERTIFICATE'   # 应为 2（�
 | CA 根/中间密钥、配置、签发 DB | docker 卷 `step-data` | **换根**，全部已签证书失去信任 | `docker run --rm -v certquay_step-data:/d -v $PWD:/b alpine tar czf /b/step-data.tgz -C /d .` |
 | CA / provisioner 密码 | `secrets/ca_password.txt`、`provisioner_password.txt` | 无法解密 CA 密钥 / 无法签 OTT | 离线备份（0600） |
 | 私钥保管主密钥 | `secrets/vault_key.txt` | 托管私钥密文**不可恢复** | 离线备份（0600），与 DB 分开存放 |
-| 台账（证书/项目/信任锚/托管密文） | `server/data/certquay.db`（WAL） | 丢台账（CA 侧证书仍有效，但失去列表/到期跟踪） | 停服后拷贝 db（或 sqlite3 `.backup`） |
-| root 缓存 | `server/data/root_ca.pem` | 可重新用指纹引导 | 随台账一起备份 |
+| 台账（证书/项目/信任锚/托管密文） | 容器化：卷 `server-data:/data/certquay.db`；开发模式：`server/data/certquay.db`（均 WAL） | 丢台账（CA 侧证书仍有效，但失去列表/到期跟踪） | 停服后拷贝 db（或 sqlite3 `.backup`）；容器化见下方卷备份 |
+| root 缓存 | 容器化：`server-data:/data/root_ca.pem`；开发：`server/data/root_ca.pem` | 可重新自动 TOFU 引导 | 随台账一起备份 |
 
 - 台账 schema **自动迁移**：启动时 `CREATE TABLE IF NOT EXISTS` + 增列
   （`external/issuer/is_ca/subject/key_algorithm/key_escrow/anchor_id`，
   已存在时忽略 duplicate column），旧库直接升级，无需手工 SQL
-- 迁移到新机器：恢复 `step-data` 卷 + `secrets/` 三文件 + `server/data/`，
-  密码一致即可原样启动（指纹无需重设）
+- 迁移到新机器：恢复 `step-data` 卷 + `server-data` 卷（或 `server/data/`）+
+  `secrets/` 三文件，密码一致即可原样 `docker compose up -d`（指纹无需重设；
+  root 缓存在 `server-data:/data/root_ca.pem`，缺失时自动 TOFU 重新引导）
 
-## 6. 内网单机部署（无容器化 server 的现状方案）
+卷备份/恢复（容器化部署）：
 
-`docker-compose.yml` 中的 `server` 服务需要自写 Dockerfile（**M3 待办，尚未提供**），
-当前推荐：step-ca 用 compose，server 用二进制 + systemd，前端静态托管。
+```bash
+# 备份两个数据卷
+docker run --rm -v certquay_step-data:/d -v $PWD:/b alpine tar czf /b/step-data.tgz -C /d .
+docker run --rm -v certquay_server-data:/d -v $PWD:/b alpine tar czf /b/server-data.tgz -C /d .
+# 恢复（先建空卷再解包）
+docker run --rm -v certquay_step-data:/d -v $PWD:/b alpine tar xzf /b/step-data.tgz -C /d
+```
+
+`secrets/` 三个文件（`ca_password.txt` / `provisioner_password.txt` /
+`vault_key.txt`）单独离线备份，**不要**与卷一起存在同一处。
+
+## 6. 非容器化部署（二进制 + systemd，备选）
+
+§3.0 的容器化部署是默认推荐。若需裸机运行（无 Docker）：step-ca 仍需容器或二进制，
+server 编译为 `certquay-server` 用 systemd 托管，前端已内嵌进二进制（`go build` 前把
+`web/dist` 拷到 `server/internal/webui/dist/` 即可内嵌，否则仅暴露 /api）。
 
 ```ini
 # /etc/systemd/system/certquay.service
@@ -181,7 +271,8 @@ User=certquay
 WantedBy=multi-user.target
 ```
 
-nginx 托管前端并代理 API（生产务必套 HTTPS，见 §8）：
+前端已内嵌，`:8080` 直接提供 UI + API，通常无需 nginx。若要对外加 TLS / 域名 /
+访问控制，仍可用反代套一层（生产务必套 HTTPS，见 §8）：
 
 ```nginx
 server {
@@ -189,9 +280,7 @@ server {
     server_name certquay.internal;
     # ssl_certificate     … 可用本系统签发的服务端证书
     # ssl_certificate_key …
-    root /opt/certquay/web/dist;
-    location / { try_files $uri /index.html; }
-    location /api/ { proxy_pass http://127.0.0.1:8080; }
+    location / { proxy_pass http://127.0.0.1:8080; }   # UI + API 一并转发
 }
 ```
 
@@ -201,15 +290,24 @@ server {
 
 ## 7. 升级与重启
 
+容器化部署：
+
 ```bash
 git pull
+docker compose up -d --build          # 重建镜像 + 滚动重启（数据卷保留）
+```
+
+裸机部署：
+
+```bash
 cd server && go build -o certquay-server . && systemctl restart certquay
-cd web && npm install && npm run build     # 静态文件覆盖发布
-docker compose pull step-ca && docker compose up -d step-ca   # CA 镜像升级（数据卷保留）
+cd web && npm install && npm run build     # 前端产物，构建内嵌时需拷到 webui/dist
 ```
 
 - server 重启不影响已下发证书；`step-data` 卷保留则根不变
-- 升级 step-ca 镜像前备份卷；provisioner claims（99 年上限）存于卷内，随卷保留
+- `docker compose down`（**不加 `-v`**）只删容器不删卷；加 `-v` 会连 CA 与台账一起删
+- 升级 step-ca 基础镜像（改 `ca/Dockerfile` 的 `FROM`）前备份卷；provisioner claims
+  （99 年上限）与模板存于卷内，随卷保留；entrypoint 每次启动幂等校验，缺失才补写
 
 ## 8. 安全边界（部署前必读）
 
@@ -221,15 +319,25 @@ docker compose pull step-ca && docker compose up -d step-ca   # CA 镜像升级�
 - 信任锚（🛡️ 面板登记的外部根）**只影响台账链校验结论**，不改变系统 TLS 信任、
   不参与签发；对外分发的信任根始终只有本 CA（`GET /api/roots`，根 + 中间）
 - step-ca `/admin` API 默认关闭；开启前先设计 admin 权限模型
+- **TOFU 引导的信任模型**：首次无缓存/无指纹时自动跳过 TLS 校验取根并落盘缓存，
+  此后严格校验缓存根。这默认信任"首个应答的 CA"，适用于本机/可信内网的 compose
+  组网；不可信网络请手设 `CERTQUAY_ROOT_FINGERPRINT` 严格引导，或核对该日志行指纹
+  与 CA 侧一致
+- **镜像 uid 约定**：CA 镜像（官方基础镜像）与 server 镜像均以 uid/gid **1000** 运行。
+  宿主用户非 1000 且用 bind mount `./secrets` 时需给容器加 `user:`，否则读不到密码
+  （§3.0 要点）
 
 ## 9. 故障排查
 
 | 现象 | 原因与处理 |
 |---|---|
-| server 启动报 `初始化 CA 客户端失败` | 无 root 缓存且未设指纹：从 `docker compose logs step-ca` 取 Root fingerprint 设置 `CERTQUAY_ROOT_FINGERPRINT` |
-| `读取 provisioner 密码失败` | `secrets/provisioner_password.txt` 缺失或路径不对（相对 server/ 工作目录） |
-| CA 容器起不来 / 解密失败 | 密码文件与 `step-data` 卷初始化时不一致；恢复原密码，或（**破坏性**）删卷重新初始化并重跑 3.3 |
-| 签发 403 duration 超限 | 未执行 3.3 放宽 claims，或重建卷后忘记重跑 |
+| server 启动报 `初始化 CA 客户端失败` | 无 root 缓存且 CA 不可达（`step-ca` 未 healthy）：`docker compose ps`、`curl -k https://localhost:9000/health`；容器化会自动 TOFU 引导，仅严格模式（手设 `CERTQUAY_ROOT_FINGERPRINT`）需核对指纹 |
+| server 日志 `TOFU 自动引导…请与 CA 侧核对` | 正常首启行为，打印的即根指纹；与 `docker exec certquay-step-ca step certificate fingerprint /home/step/certs/root_ca.crt` 一致即可，缓存后不再出现 |
+| server `permission denied` 读 `/secrets/*.txt` | 容器 uid 1000 与 bind mount `./secrets` 属主不符：给 server 服务加 `user: "UID:GID"`（§3.0 要点） |
+| `读取 provisioner 密码失败` | `secrets/provisioner_password.txt` 缺失或路径不对（容器内 `/secrets/…`，见 compose；开发模式相对 server/ 工作目录） |
+| CA 容器起不来 / 解密失败 | 密码文件与 `step-data` 卷初始化时不一致；恢复原密码，或（**破坏性**）删卷重新初始化 |
+| 重建 `step-data` 卷后签发 403 duration 超限 / purpose 无效 | §3.0 镜像由 `ca/entrypoint.sh` 自动重注入（重启 CA 容器即可）；官方镜像则重跑 §3.3 / §3.3b |
+| 用官方 step-ca 镜像签发 403 duration 超限 | 未执行 §3.3 放宽 claims，或重建卷后忘记重跑 |
 | OTT 401 `provisioner not found or invalid audience` | JWS 头缺 `kid` 或 audience 带端口；适配层已处理，自写客户端时注意（design.md §4.5） |
 | `/api/roots` 只有 1 张证书 | step-ca `/roots` 只返回根；适配层已额外拉 `/intermediates.pem` 拼接，确认 server 为最新代码 |
 | 信任根面板 502 | CA 不可达：`docker compose ps step-ca`、`curl -k https://localhost:9000/health` |

@@ -13,6 +13,7 @@ import (
 	"github.com/certquay/certquay/server/internal/caclient"
 	"github.com/certquay/certquay/server/internal/keyvault"
 	"github.com/certquay/certquay/server/internal/store"
+	"github.com/certquay/certquay/server/internal/webui"
 )
 
 func env(key, def string) string {
@@ -57,7 +58,8 @@ func main() {
 	}
 	password := strings.TrimSpace(string(pwBytes))
 
-	// 信任根：优先已缓存的 root 文件，否则用指纹引导并落盘
+	// 信任根：优先已缓存的 root 文件，其次指纹引导；都没有时尝试 TOFU 自动引导
+	// （仅限可信内网/本机部署；compose 单镜像场景免手工设指纹）
 	var rootPEM []byte
 	if b, err := os.ReadFile(rootFile); err == nil && len(b) > 0 {
 		rootPEM = b
@@ -67,6 +69,16 @@ func main() {
 		RootFingerprint:     rootFingerprint,
 		ProvisionerName:     provisionerName,
 		ProvisionerPassword: password,
+	}
+	if len(rootPEM) == 0 && rootFingerprint == "" {
+		// 引导场景（无缓存、无指纹）：TOFU 取回 root 并打印指纹供核对。
+		// 适用于 compose 单机部署；不受信网络环境应手设 CERTQUAY_ROOT_FINGERPRINT。
+		if pem, err := caclient.FetchRootTOFU(caURL); err == nil {
+			rootPEM = pem
+			log.Printf("TOFU 自动引导 CA 信任根，SHA256 指纹: %s（请与 CA 侧核对）", caclient.TOFUVerify(pem))
+		} else {
+			log.Printf("TOFU 引导失败: %v（可手设 CERTQUAY_ROOT_FINGERPRINT）", err)
+		}
 	}
 	client, err := caclient.New(cfg, rootPEM)
 	if err != nil {
@@ -97,6 +109,7 @@ func main() {
 	srv := api.NewServer(st, client, project, vault)
 	mux := http.NewServeMux()
 	srv.Routes(mux)
+	webui.Register(mux) // 单端口提供 UI + API（dist 缺失时自动跳过）
 
 	httpSrv := &http.Server{
 		Addr:              listen,
