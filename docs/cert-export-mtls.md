@@ -8,11 +8,14 @@ EKU=clientAuth），均由 CertQuay CA 签发。
 
 ## 1. 先理解 CertQuay 的三级证书链
 
-```mermaid
-graph TD
-    R["CertQuay Root CA（自签根）"] --> I["CertQuay Intermediate CA（中间 CA）"]
-    I --> S["pres（服务端叶子证书）"]
-    I --> C["pmas（客户端叶子证书）"]
+```plantuml
+@startuml
+skinparam defaultFontSize 12
+skinparam linetype ortho
+[R "CertQuay Root CA\n（自签根）"] --> [I "CertQuay Intermediate CA\n（中间 CA）"]
+[I "CertQuay Intermediate CA\n（中间 CA）"] --> [S "pres\n（服务端叶子证书）"]
+[I] --> [C "pmas\n（客户端叶子证书）"]
+@enduml
 ```
 
 TLS 握手时，**出示方**发送「自己的叶子证书 + 中间 CA」；**验证方**只需持有

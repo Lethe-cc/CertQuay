@@ -22,6 +22,36 @@
               └─ secrets/（provisioner 密码 + 私钥保管主密钥）
 ```
 
+```plantuml
+@startuml
+skinparam defaultFontSize 12
+left to right direction
+actor "🖥️ 浏览器 / curl" as BR
+node "宿主机（docker compose）" {
+  node "容器 certquay-step-ca\ncertquay/ca:local" as C1 {
+    component "certquay-entrypoint.sh\n首启 step ca init\n+ 幂等注入 max-dur/模板" as EP
+    component "step-ca :9000\nHTTPS" as SC
+    EP ..> SC : 启动前离线改 ca.json
+  }
+  node "容器 certquay-server\ncertquay/server:local\n（uid 1000）" as C2 {
+    component "certquay-server :8080\nUI（内嵌 dist）+ /api\n+ 台账 + keyvault" as SRV
+  }
+  database "卷 certquay_step-data\n/home/step\nCA 密钥·ca.json·签发 DB" as SD
+  database "卷 certquay_server-data\n/data\ncertquay.db·root_ca.pem" as SV
+  folder "./secrets（bind mount，不入 git/镜像）" {
+    artifact "ca_password.txt\nprovisioner_password.txt\nvault_key.txt（首启生成）" as SECD
+  }
+}
+BR --> SRV : http://localhost:8080
+SRV --> SC : https://step-ca:9000\nOTT / mTLS\nTOFU 引导后严格校验
+C1 --> SD : 读写
+C2 --> SV : 读写
+C1 ..> SECD : 只读（:ro）
+C2 ..> SECD : 读写（vault_key 首启回写）
+note bottom of C2 : depends_on：step-ca healthy 后才启动
+@enduml
+```
+
 ## 2. 前置条件
 
 - **Docker**（含 compose 插件）。Debian/Ubuntu：`sudo apt install docker.io containerd`，
@@ -79,6 +109,40 @@ curl -s localhost:8080/api/health     # {"ca":"ok","keyVault":true,"server":"ok"
    可与 `docker compose logs step-ca` 核对），成功后缓存进 `server-data` 卷；
    初始化台账 DB 与默认项目；首次签发托管私钥时自动生成 `secrets/vault_key.txt`
    （**请立即离线备份**，见 §5）
+
+```plantuml
+@startuml
+skinparam defaultFontSize 12
+autonumber
+actor "运维" as OP
+participant "docker compose" as DC
+participant "certquay/ca:local\nentrypoint" as CE
+database "卷 step-data" as SD
+participant "certquay-server:local\n（main.go）" as SV
+database "卷 server-data" as SVOL
+participant "secrets/" as SEC
+
+OP -> DC : up -d --build
+DC -> CE : 启动 step-ca 容器
+CE -> SD : 无 ca.json？
+alt 首次（卷为空）
+  CE -> CE : 借官方 /entrypoint.sh\nstep ca init（读 SEC/ca_password.txt）
+  CE -> SD : 写入根/中间密钥、ca.json
+  CE -> CE : step ca provisioner update --ca-config（离线）\n注入 max-dur=867240h + leaf 用途模板
+else 已初始化
+  CE -> CE : 幂等校验（已注入则跳过）
+end
+CE -> CE : exec step-ca 启动 :9000
+DC ->> DC : 健康检查 step ca health
+DC -> SV : step-ca healthy 后启动 server
+SV -> SEC : 读 provisioner 密码 / vault 主密钥
+SV -> SV : 无 root 缓存且无指纹？\nTOFU：GET /roots.pem 取自签根\n日志打印指纹供核对
+SV -> SVOL : 写 root_ca.pem 缓存\n建 certquay.db（WAL）+ 默认项目
+SV -> SV : 监听 :8080（UI + /api）
+OP -> SV : 浏览器打开 http://localhost:8080
+note right of SV : 首次签发托管时自动生成\nsecrets/vault_key.txt → 立即离线备份
+@enduml
+```
 
 要点与注意：
 

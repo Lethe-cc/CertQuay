@@ -256,6 +256,29 @@ step-ca (certquay/ca:local, :9000)
    └─ entrypoint：首启 step ca init + 离线注入 max-dur(99y)/用途模板（幂等）
 ```
 
+```plantuml
+@startuml
+skinparam defaultFontSize 12
+left to right direction
+actor "🖥️ 浏览器" as B
+node "certquay-server（Go :8080）" {
+  component "内嵌前端 · /api handlers\nOTT 签发 · mTLS 续期 · OTT 吊销\nSQLite 台账 · AES-256-GCM 私钥托管" as X
+  database "台账 certquay.db\n（卷 server-data）" as DB
+  X --> DB
+}
+node "step-ca（:9000）" {
+  component "root + intermediate\nprovisioner certquay (JWK)" as Y
+}
+artifact "secrets/\nprovisioner 密码 · vault 主密钥" as SEC
+B --> X : http://localhost:8080\nUI + /api（同端口）
+X --> Y : HTTPS\n无缓存时 TOFU 引导，此后严格校验
+X ..> SEC : 读
+@enduml
+```
+
+> 完整的组件图 / 数据模型 ER 图 / 证书生命周期状态机 / 签发时序图见
+> [设计方案 §3、§4.5、§5.2](docs/design.md)。
+
 ## 安全说明
 
 - `secrets/`、私钥（`*.key`/`*.pem`）、台账 DB 均已 `.gitignore`，**绝不入 git**

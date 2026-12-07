@@ -67,6 +67,43 @@ step-ca (官方镜像, :9000)
 **分工原则**：step-ca 负责密码学与签发引擎；CertQuay 只做业务层
 （台账、鉴权、项目权限、UI），不重复造 CA。
 
+```plantuml
+@startuml
+skinparam componentStyle rectangle
+skinparam defaultFontSize 12
+
+actor "🖥️ 浏览器" as UI
+package "certquay-server :8080（Go，单容器/单二进制）" {
+  [webui\n内嵌前端静态资源] as WUI
+  [api\n/api/* handlers] as API
+  [caclient\nOTT / Sign / Renew / Revoke / 信任引导] as CL
+  [keyvault\nAES-256-GCM 私钥托管] as KV
+  database "store\nSQLite 台账" as ST
+}
+package "step-ca :9000（certquay/ca 镜像）" {
+  [签发引擎\nroot + intermediate] as ENG
+  [provisioner certquay\nJWK / ES256] as PRV
+}
+database "卷 server-data\ncertquay.db · root_ca.pem" as V1
+database "卷 step-data\nCA 密钥 · ca.json" as V2
+folder "secrets/（bind mount）" {
+  [provisioner 密码 · vault 主密钥] as SEC
+}
+
+UI --> WUI : /（UI）
+UI --> API : /api/*
+API --> CL
+API --> ST
+API --> KV
+CL --> ENG : HTTPS + OTT/mTLS
+CL --> PRV
+ST ..> V1 : 持久化
+ENG ..> V2 : 持久化
+KV ..> SEC : 读主密钥
+CL ..> SEC : 读密码
+@enduml
+```
+
 ### 3.1 技术栈
 
 | 层 | 技术 | 说明 |
@@ -75,6 +112,83 @@ step-ca (官方镜像, :9000)
 | 适配层 | Go + step-ca SDK (`ca.Client`) + SQLite | OTT 生成、SDK 调用封装、台账 CRUD |
 | CA | `smallstep/step-ca:latest` | 官方镜像，docker compose 编排 |
 | 部署 | docker-compose | step-ca + server 两容器；SQLite 免独立 DB 容器 |
+
+### 3.2 台账数据模型（SQLite）
+
+```plantuml
+@startuml
+skinparam defaultFontSize 12
+hide circle
+skinparam linetype ortho
+
+entity projects {
+  *id : int
+  --
+  *name : text <<UK>> default 不可删
+  provisioner : text 目前所有项目共用 certquay
+  description : text
+}
+entity certificates {
+  *id : int
+  --
+  *project_id : int <<FK>>
+  anchor_id : int 0=未命中锚
+  *serial : text <<UK>>
+  common_name : text
+  sans : text 逗号分隔
+  not_before / not_after : timestamp
+  status : text active | revoked | expired
+  fingerprint : text SHA256
+  cert_pem / chain_pem : text
+  external : int 1=导入纳管 禁续期/吊销
+  issuer / subject : text
+  is_ca : int
+  key_algorithm : text RSA-2048 / ECDSA-P-256
+  key_escrow : text AES-256-GCM 密文 空=未托管
+  revoked_at : timestamp
+}
+entity trust_anchors {
+  *id : int
+  --
+  name : text
+  subject : text
+  *fingerprint : text <<UK>> 自签根 登记去重
+  cert_pem : text
+}
+entity project_roots {
+  *project_id : int <<FK>>
+  *fingerprint : text 本 CA 根或已登记锚
+}
+
+projects ||--o{ certificates : 1:N 归属
+projects ||--o{ project_roots : 关联信任根
+trust_anchors ||--o{ project_roots : 按 fingerprint 关联
+trust_anchors |o..o{ certificates : 链校验命中 anchor_id
+@enduml
+```
+
+### 3.3 证书生命周期状态机
+
+```plantuml
+@startuml
+skinparam defaultFontSize 12
+[*] --> active : 签发（POST /api/certificates）
+[*] --> active : 导入外部证书（external=1，仅纳管）
+state active {
+  active : 可下载 / 续期 / 吊销 / 托管私钥
+}
+active --> expired : not_after < now（列表时惰性刷新）
+active --> active : 续期（仅本 CA 签发）\nmTLS /renew 同记录更新序列号与有效期，不换钥
+active --> revoked : 吊销（仅本 CA 签发）\nOTT /revoke 入 CRL，不可恢复
+active --> [*] : 取消纳管（DELETE 仅删台账）\nexternal 可直接删；本 CA 有效证书须先吊销否则 409
+revoked --> [*] : 取消纳管
+expired --> [*] : 取消纳管
+note right of revoked
+  取消纳管只删台账记录，
+  不影响 CA 侧证书效力
+end note
+@enduml
+```
 
 ## 4. step-ca API 清单（源码核实，v0.30.2）
 
@@ -122,6 +236,40 @@ step-ca (官方镜像, :9000)
 3. 构造 JWT：`iss`=provisioner 名、`sub`=证书主体（CN/SAN）、
    `aud`=CA 的 sign audience、`sans` 声明、短有效期、唯一 `jti`（防重放）
 4. 私钥签名 → 作为 `/sign` 请求体的 `ott` 字段提交 CSR
+
+```plantuml
+@startuml
+skinparam defaultFontSize 12
+autonumber
+actor "浏览器" as B
+participant "api（server）" as API
+participant "caclient" as CC
+participant "keyvault" as KV
+database "store（SQLite）" as ST
+participant "step-ca" as CA
+
+B -> API : POST /api/certificates\n{cn, sans, duration, purpose, escrowKey}
+API -> CC : Sign(SignRequest)
+CC -> CA : GET /provisioners（取 kid）
+CA --> CC : encryptedKey（JWE）
+CC -> CC : jose.Decrypt(JWE, provisioner 密码)\n→ ES256 私钥
+CC -> CC : 生成 ECDSA P-256 密钥对 + CSR
+CC -> CC : 构造 OTT JWT\n（iss/sub/aud/sans/jti/exp 5m，头带 kid）
+CC -> CA : POST /sign {csr, ott, notBefore, templateData}
+CA --> CC : 签发的 leaf 证书
+CC --> API : result（cert, keyPair）
+alt escrowKey = true（默认）
+  API -> KV : Encrypt(私钥, vault 主密钥)
+  KV --> API : 密文
+end
+API -> ST : 记录台账（含 key_escrow 密文）
+API --> B : 201 {certificate, privateKey, warning}
+note over API, B
+  托管时私钥入库后仍回显一次；
+  未托管（模式 A）仅此一次，立即保存
+end note
+@enduml
+```
 
 > SDK 侧函数：`ca.NewClient` / `client.Sign` / `client.Renew` /
 > `client.Revoke` / `client.Roots` / `client.Health`；
@@ -221,6 +369,39 @@ services:
     depends_on:
       step-ca: { condition: service_healthy }
 ```
+
+```plantuml
+@startuml
+skinparam defaultFontSize 12
+left to right direction
+actor "🖥️ 浏览器" as BR
+node "宿主机" {
+  node "容器 certquay-step-ca\ncertquay/ca:local" as C1 {
+    component "certquay-entrypoint.sh\n首启 step ca init\n幂等注入 max-dur 与模板" as EP
+    component "step-ca :9000" as SC
+    EP ..> SC : 启动前离线改 ca.json
+  }
+  node "容器 certquay-server\ncertquay/server:local（uid 1000）" as C2 {
+    component "certquay-server :8080\nUI + /api + 台账 + keyvault" as SRV
+  }
+  database "卷 certquay_step-data\n/home/step" as SD
+  database "卷 certquay_server-data\n/data" as SV
+  folder "./secrets bind mount" {
+    artifact "ca_password\nprovisioner_password\nvault_key（首启回写）" as SECD
+  }
+}
+BR --> SRV : http://localhost:8080
+SRV --> SC : https://step-ca:9000\nOTT/mTLS，TOFU 引导后严格校验
+C1 --> SD
+C2 --> SV
+C1 ..> SECD : 只读
+C2 ..> SECD : 读写
+note bottom of C1 : depends_on：step-ca healthy 后才启动 server
+@enduml
+```
+
+> 部署相关的完整视图（首启时序、容器/卷拓扑）另见
+> [deployment.md §3.0](deployment.md) 的 PlantUML 图。
 
 ### 5.3 环境踩坑记录（Debian 13）
 
